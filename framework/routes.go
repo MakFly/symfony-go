@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/MakFly/symfony-go/event"
@@ -124,6 +126,35 @@ func (l *RouterListener) onRequest(e *httpkernel.RequestEvent) error {
 	r.Attributes.Set(httpkernel.ControllerAttribute, match.Route.Controller)
 	l.logger.Debug("Matched route", "route", match.Route.Name, "method", r.Method, "path", r.PathInfo())
 	return nil
+}
+
+// HostListener refuses the requests whose Host header is not one the
+// application answers to. Symfony: Request::setTrustedHosts().
+type HostListener struct {
+	patterns []*regexp.Regexp
+}
+
+// Subscribe implements event.Subscriber. It runs before everything else:
+// neither the session nor the router may act on an untrusted host.
+func (l *HostListener) Subscribe(d *event.Dispatcher) {
+	event.Listen(d, l.onRequest, event.Priority(256))
+}
+
+func (l *HostListener) onRequest(e *httpkernel.RequestEvent) error {
+	if !e.IsMainRequest() {
+		return nil
+	}
+	host := e.Request.HTTPHost()
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	for _, pattern := range l.patterns {
+		if pattern.MatchString(host) {
+			return nil
+		}
+	}
+	return httpkernel.BadRequest(fmt.Sprintf("Untrusted Host %q.", host))
 }
 
 // SessionListener gives each request its (lazy) session and saves it when

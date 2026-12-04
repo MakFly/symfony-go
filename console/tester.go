@@ -99,8 +99,8 @@ func (t *CommandTester) Execute(ctx context.Context, args ...string) int {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	rio := t.app.setupIO(args, stdin, &t.stdout, &t.stderr, opts)
-	if t.app.countFlag(args, "help") > 0 {
+	rio := t.app.setupIO(t.reg.def, args, stdin, &t.stdout, &t.stderr, opts)
+	if t.app.countFlag(t.reg.def, args, "help") > 0 {
 		t.code, t.err = t.app.finish(rio.out, t.app.describeCommand(rio.out, t.reg.def), "")
 		return t.code
 	}

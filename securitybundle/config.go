@@ -66,6 +66,10 @@ func (c *Config) Firewall(name string, firewall Firewall) {
 // AccessControl requires one of the attributes (roles, IS_AUTHENTICATED_FULLY,
 // PUBLIC_ACCESS…) for the paths matching pattern. Only the first matching
 // rule applies. Symfony: access_control.
+//
+// A rule also applies to the paths no firewall handles: as nobody can
+// authenticate there, they answer 401 unless the rule is PUBLIC_ACCESS. Only
+// a Disabled firewall switches the rules off.
 func (c *Config) AccessControl(pattern string, attributes ...string) *AccessRule {
 	rule := &AccessRule{pattern: pattern, attributes: attributes}
 	c.rules = append(c.rules, rule)
@@ -80,7 +84,7 @@ type AccessRule struct {
 	attributes []string
 }
 
-// Methods restricts the rule to these HTTP methods.
+// Methods restricts the rule to these HTTP methods. GET includes HEAD.
 func (r *AccessRule) Methods(methods ...string) *AccessRule {
 	for _, m := range methods {
 		r.methods = append(r.methods, strings.ToUpper(m))
@@ -92,7 +96,9 @@ func (r *AccessRule) matches(req *httpfoundation.Request) bool {
 	if len(r.methods) > 0 {
 		found := false
 		for _, m := range r.methods {
-			found = found || m == req.Method
+			// The router answers HEAD with the GET route: a rule for GET
+			// covers both, or HEAD would slip past it.
+			found = found || m == req.Method || (m == "GET" && req.Method == "HEAD")
 		}
 		if !found {
 			return false

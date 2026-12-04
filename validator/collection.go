@@ -1,7 +1,10 @@
 package validator
 
 import (
+	"hash/maphash"
+	"math"
 	"reflect"
+	"slices"
 	"strconv"
 )
 
@@ -213,7 +216,8 @@ func (c Count) Validate(value any, ctx *Context) {
 
 // Unique requires a slice or array without duplicate elements. Elements are
 // compared strictly, type included, and the first duplicate is reported. Null
-// is ignored.
+// is ignored. Pointers are followed, in the elements and inside them: two
+// pointers to equal values are duplicates.
 //
 // Symfony: Assert\Unique.
 type Unique struct {
@@ -235,22 +239,31 @@ func (c Unique) Validate(value any, ctx *Context) {
 		return
 	}
 	seen := make(map[any]struct{}, rv.Len())
-	var unhashable []any
+	// The other elements are grouped by deepHash, so that each one is only
+	// compared with the few that may equal it. The ones deepHash gives up on
+	// are compared with all the others.
+	var unhashable, unhashed []any
+	buckets := make(map[uint64][]any)
 	for i := range rv.Len() {
 		element := rv.Index(i).Interface()
 		if c.Normalizer != nil {
 			element = c.Normalizer(element)
 		}
 		duplicate := false
-		if element == nil || reflect.ValueOf(element).Comparable() {
+		if element == nil || plain(reflect.TypeOf(element)) {
 			_, duplicate = seen[element]
 			seen[element] = struct{}{}
 		} else {
-			for _, other := range unhashable {
-				if reflect.DeepEqual(element, other) {
-					duplicate = true
-					break
-				}
+			equalsAny := func(others []any) bool {
+				return slices.ContainsFunc(others, func(other any) bool { return reflect.DeepEqual(element, other) })
+			}
+			budget := deepHashBudget
+			if hash := deepHash(reflect.ValueOf(element), &budget); budget < 0 {
+				duplicate = equalsAny(unhashable)
+				unhashed = append(unhashed, element)
+			} else {
+				duplicate = equalsAny(buckets[hash]) || equalsAny(unhashed)
+				buckets[hash] = append(buckets[hash], element)
 			}
 			unhashable = append(unhashable, element)
 		}
@@ -262,4 +275,103 @@ func (c Unique) Validate(value any, ctx *Context) {
 			return
 		}
 	}
+}
+
+// plain reports whether == and reflect.DeepEqual agree on the values of type
+// t, which can then be map keys: t holds no pointer or interface, that == would
+// compare by identity, and no slice, map or func, that it cannot compare.
+func plain(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Bool, reflect.String,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128:
+		return true
+	case reflect.Array:
+		return plain(t.Elem())
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if !plain(t.Field(i).Type) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// deepHashBudget bounds the number of nested values deepHash visits for one
+// element. Only a huge element, or one that contains itself, exceeds it.
+const deepHashBudget = 1 << 16
+
+// deepHashSeed is random, so that elements cannot be crafted to collide.
+var deepHashSeed = maphash.MakeSeed()
+
+// deepHash returns a hash of v such that two values equal for
+// reflect.DeepEqual have the same hash. Every value visited is taken from
+// budget; once it is negative the hash is meaningless and must not be used.
+func deepHash(v reflect.Value, budget *int) uint64 {
+	var h maphash.Hash
+	h.SetSeed(deepHashSeed)
+	writeDeepHash(&h, v, budget)
+	return h.Sum64()
+}
+
+func writeDeepHash(h *maphash.Hash, v reflect.Value, budget *int) {
+	if *budget--; *budget < 0 || !v.IsValid() {
+		return
+	}
+	h.WriteByte(byte(v.Kind()))
+	number := func(n uint64) { maphash.WriteComparable(h, n) }
+	float := func(f float64) {
+		if f == 0 {
+			f = 0 // -0 equals +0
+		}
+		number(math.Float64bits(f))
+	}
+	switch v.Kind() {
+	case reflect.Bool:
+		if v.Bool() {
+			number(1)
+		}
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		number(uint64(v.Int()))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		number(v.Uint())
+	case reflect.Float32, reflect.Float64:
+		float(v.Float())
+	case reflect.Complex64, reflect.Complex128:
+		float(real(v.Complex()))
+		float(imag(v.Complex()))
+	case reflect.String:
+		number(uint64(v.Len()))
+		h.WriteString(v.String())
+	case reflect.Pointer, reflect.Interface:
+		if !v.IsNil() {
+			writeDeepHash(h, v.Elem(), budget)
+		}
+	case reflect.Slice, reflect.Array:
+		number(uint64(v.Len()))
+		for i := range v.Len() {
+			writeDeepHash(h, v.Index(i), budget)
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			writeDeepHash(h, v.Field(i), budget)
+		}
+	case reflect.Map:
+		// The entries are summed, because they come in no particular order.
+		var sum uint64
+		for iter := v.MapRange(); iter.Next(); {
+			var entry maphash.Hash
+			entry.SetSeed(deepHashSeed)
+			writeDeepHash(&entry, iter.Key(), budget)
+			writeDeepHash(&entry, iter.Value(), budget)
+			sum += entry.Sum64()
+		}
+		number(uint64(v.Len()))
+		number(sum)
+	}
+	// Functions, channels and unsafe pointers are only equal to themselves:
+	// their kind is enough.
 }

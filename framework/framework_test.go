@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MakFly/symfony-go/browserkit"
 	"github.com/MakFly/symfony-go/console"
@@ -640,5 +642,49 @@ func TestRunWith(t *testing.T) {
 	os.Unsetenv("APP_ENV")
 	if code, out = run("list"); code != 1 || !strings.Contains(out, ".env.local:1") {
 		t.Fatalf("broken .env: code=%d\n%s", code, out)
+	}
+}
+
+func TestTrustedHosts(t *testing.T) {
+	_, client := mustBoot(t, appOptions{configure: func(cfg *framework.Config) {
+		cfg.TrustedHosts = []string{`^example\.com$`, `^(.+\.)?example\.org$`}
+	}})
+	for host, want := range map[string]int{
+		"http://example.com":          http.StatusOK,
+		"http://EXAMPLE.com:8080":     http.StatusOK, // case and port are ignored
+		"http://api.example.org":      http.StatusOK,
+		"http://example.com.evil.net": http.StatusBadRequest,
+		"http://evil.net":             http.StatusBadRequest,
+		"http://localhost":            http.StatusBadRequest,
+	} {
+		client.SetBaseURL(host)
+		client.Get("/").AssertStatus(want)
+	}
+
+	// Without the option every host is served, as before.
+	_, open := mustBoot(t, appOptions{})
+	open.SetBaseURL("http://anything.test")
+	open.Get("/").AssertSuccessful()
+
+	// A pattern that does not compile stops the boot.
+	kernel, _ := newApp(t, appOptions{configure: func(cfg *framework.Config) { cfg.TrustedHosts = []string{"("} }})
+	if err := kernel.Boot(); err == nil || !strings.Contains(err.Error(), "trusted_hosts") {
+		t.Fatalf("expected a trusted_hosts error, got %v", err)
+	}
+}
+
+func TestClearCSRFTokensForgetsEveryToken(t *testing.T) {
+	r := httpfoundation.NewRequest(httptest.NewRequest(http.MethodGet, "/", nil))
+	r.SetSession(httpfoundation.NewSession(context.Background(), httpfoundation.NewMemorySessionHandler(), "sid", "", time.Hour))
+	manager := framework.CSRFTokenManager(r)
+	// The empty id is a legal token id like any other.
+	tokens := map[string]string{"": manager.Token(""), "authenticate": manager.Token("authenticate")}
+
+	framework.ClearCSRFTokens(r)
+
+	for id, token := range tokens {
+		if framework.CSRFTokenManager(r).IsTokenValid(id, token) {
+			t.Errorf("the token of id %q survived ClearCSRFTokens", id)
+		}
 	}
 }

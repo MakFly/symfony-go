@@ -486,7 +486,7 @@ func renderTable(f *Formatter, headers []string, rows [][]string, horizontal boo
 				}
 				pad := strings.Repeat(" ", width-f.visibleWidth(cell))
 				if i < len(row.header) && row.header[i] {
-					cell = "<info>" + cell + "</info>"
+					cell = "<info>" + escapeTrailingBackslash(cell) + "</info>"
 				}
 				b.WriteString(" " + cell + pad + " ")
 				b.WriteByte(' ')

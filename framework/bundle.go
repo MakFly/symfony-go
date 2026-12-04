@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -89,6 +90,14 @@ type Config struct {
 	// "private_ranges") whose X-Forwarded-* headers are trusted. Empty means
 	// none. Symfony: trusted_proxies.
 	TrustedProxies []string
+	// TrustedHosts lists regular expressions; a request whose Host header
+	// matches none of them is answered 400. Empty accepts any host, which
+	// lets a client choose the host of the absolute URLs the application
+	// generates (password reset links, redirects): set it in production.
+	// Matching ignores case and the port. Symfony: trusted_hosts.
+	//
+	//	cfg.TrustedHosts = []string{`^example\.com$`, `^(.+\.)?example\.org$`}
+	TrustedHosts []string
 	// MaxBodySize bounds request bodies. Default 10 MiB.
 	MaxBodySize int64
 	Session     SessionConfig
@@ -204,6 +213,18 @@ func (fb *FrameworkBundle) Build(b *di.Builder, k *Kernel) error {
 		b.Register(func(h httpfoundation.SessionHandler, l *slog.Logger) *SessionListener {
 			return &SessionListener{config: cfg.Session, handler: h, logger: l}
 		})
+	}
+
+	if len(cfg.TrustedHosts) > 0 {
+		hosts := &HostListener{}
+		for _, pattern := range cfg.TrustedHosts {
+			re, err := regexp.Compile("(?i)" + pattern)
+			if err != nil {
+				return fmt.Errorf("framework.trusted_hosts: invalid pattern %q: %w", pattern, err)
+			}
+			hosts.patterns = append(hosts.patterns, re)
+		}
+		b.Set(hosts)
 	}
 
 	b.Register(func(router *routing.Router, l *slog.Logger) *RouterListener {

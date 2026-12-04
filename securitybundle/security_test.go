@@ -472,3 +472,58 @@ func TestMisconfigurationStopsTheBoot(t *testing.T) {
 		}
 	})
 }
+
+func TestAccessControlAppliesOutsideOfEveryFirewall(t *testing.T) {
+	// The only firewall covers /admin: /profile is handled by none. Its
+	// access_control rule must still hold — failing open here would publish
+	// a page the configuration says is protected.
+	a, err := boot(t, nil, func(sec *securitybundle.Config) {
+		sec.Firewall("admin", securitybundle.Firewall{Pattern: "^/admin", HTTPBasic: &securitybundle.HTTPBasic{}})
+		sec.AccessControl("^/profile", "ROLE_USER")
+		sec.AccessControl("^/assets/", security.PublicAccess)
+	})
+	if err != nil {
+		t.Fatalf("boot: %v", err)
+	}
+	client := browserkit.NewClient(t, a.kernel)
+
+	client.Get("/profile").AssertStatus(http.StatusUnauthorized)
+	// Nobody can authenticate there, credentials included.
+	req, _ := http.NewRequest("GET", "/", nil)
+	req.SetBasicAuth("alice@example.com", "alice-pass")
+	client.Get("/profile", "Authorization", req.Header.Get("Authorization")).AssertStatus(http.StatusUnauthorized)
+
+	// Paths without rule, and paths opened explicitly, stay reachable.
+	client.Get("/").AssertSuccessful().AssertSee("public")
+	client.Get("/assets/app.js").AssertSuccessful()
+}
+
+func TestDisabledFirewallSkipsAccessControl(t *testing.T) {
+	// Symfony: security: false. The rule below is deliberately shadowed.
+	a, err := boot(t, nil, func(sec *securitybundle.Config) {
+		sec.Firewall("assets", securitybundle.Firewall{Pattern: "^/assets/", Disabled: true})
+		sec.Firewall("main", securitybundle.Firewall{HTTPBasic: &securitybundle.HTTPBasic{}})
+		sec.AccessControl("^/", "ROLE_USER")
+	})
+	if err != nil {
+		t.Fatalf("boot: %v", err)
+	}
+	client := browserkit.NewClient(t, a.kernel)
+	client.Get("/assets/app.js").AssertSuccessful()
+	client.Get("/").AssertStatus(http.StatusUnauthorized)
+}
+
+func TestAccessRuleForGETAlsoCoversHEAD(t *testing.T) {
+	// The router answers HEAD with the GET route, so a rule written for GET
+	// must not let HEAD through.
+	a, err := boot(t, nil, func(sec *securitybundle.Config) {
+		sec.Firewall("main", securitybundle.Firewall{HTTPBasic: &securitybundle.HTTPBasic{}})
+		sec.AccessControl("^/profile", "ROLE_USER").Methods("GET")
+	})
+	if err != nil {
+		t.Fatalf("boot: %v", err)
+	}
+	client := browserkit.NewClient(t, a.kernel)
+	client.Get("/profile").AssertStatus(http.StatusUnauthorized)
+	client.Request(http.MethodHead, "/profile", nil).AssertStatus(http.StatusUnauthorized)
+}

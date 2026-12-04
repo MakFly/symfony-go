@@ -40,7 +40,9 @@ func HandlerName(name string) HandlerOption {
 
 // FromTransport restricts the handler to messages received from the named
 // transport. A message handled synchronously, without having been received
-// from any transport, runs the handler as well.
+// from any transport, runs the handler as well. A message replayed from the
+// failure transport counts as received from the transport it failed on (its
+// SentToFailureTransportStamp).
 //
 // Symfony: #[AsMessageHandler(fromTransport: 'async')].
 func FromTransport(transport string) HandlerOption {
@@ -323,6 +325,13 @@ func (m *handleMiddleware) Handle(ctx context.Context, env Envelope, next Next) 
 	msgType := reflect.TypeOf(message)
 
 	received, wasReceived := Last[ReceivedStamp](env)
+	// A message replayed from the failure transport is handled as on the
+	// transport it failed on, or the handlers restricted to that transport,
+	// maybe the very ones that failed, would be skipped and the message
+	// acknowledged without them. Symfony: FailedMessageProcessingMiddleware.
+	if origin, ok := Last[SentToFailureTransportStamp](env); ok && wasReceived && origin.OriginalReceiverName != "" {
+		received.TransportName = origin.OriginalReceiverName
+	}
 	alreadyHandled := make(map[string]bool)
 	for _, stamp := range All[HandledStamp](env) {
 		alreadyHandled[stamp.HandlerName] = true

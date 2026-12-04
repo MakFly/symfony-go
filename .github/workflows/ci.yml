@@ -37,6 +37,35 @@ jobs:
       # the framework because of its SQLite driver; the integration job runs it.
       - run: go test -race -short ./...
 
+  postgres:
+    name: PostgreSQL
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          # A throw-away server that lives for the duration of the job.
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - name: Data layer against a real PostgreSQL server
+        working-directory: database/pgtest
+        run: go vet ./... && go test -race ./...
+        env:
+          TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+          # Without a server the tests skip: here that must be a failure.
+          REQUIRE_POSTGRES: "1"
+
   integration:
     name: Integration
     runs-on: ubuntu-latest
@@ -53,7 +82,19 @@ jobs:
       - name: Benchmark application builds
         working-directory: benchmarks/goapp
         run: go vet ./...
+      - name: Example application builds
+        working-directory: examples/symfony-interop/go
+        run: go vet ./...
       - name: install.sh
-        run: shellcheck install.sh && scripts/test-install.sh
+        run: shellcheck install.sh examples/symfony-interop/run.sh && scripts/test-install.sh
       - name: An application created from a published version
         run: scripts/e2e-published.sh
+
+  interop:
+    name: Symfony PHP and Symfony Go together
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # A real Symfony application and a Symfony Go service exchanging
+      # messages through one PostgreSQL database, in Docker.
+      - run: examples/symfony-interop/run.sh

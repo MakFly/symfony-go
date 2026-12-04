@@ -356,16 +356,27 @@ func divisible(x, y number) bool {
 	if math.Mod(xf, yf) == 0 {
 		return true
 	}
+	if y.kind != numberFloat {
+		return false
+	}
 	// Symfony: tolerate the rounding error of decimal fractions, so that 0.3
-	// is a multiple of 0.1.
+	// is a multiple of 0.1. Only a float divisor can be such a fraction.
 	quotient := xf / yf
 	return fmt.Sprintf("%.12e", quotient) == fmt.Sprintf("%.12e", math.Round(quotient))
 }
 
-// sortedKeys returns the keys of the map rv in a stable order.
-func sortedKeys(rv reflect.Value) []reflect.Value {
-	keys := rv.MapKeys()
-	slices.SortFunc(keys, func(a, b reflect.Value) int {
+// mapEntry is a key of a map and its value.
+type mapEntry struct{ key, value reflect.Value }
+
+// sortedEntries returns the entries of the map rv in a stable order of keys.
+// The values are read while iterating: a NaN key cannot be looked up again.
+func sortedEntries(rv reflect.Value) []mapEntry {
+	entries := make([]mapEntry, 0, rv.Len())
+	for iter := rv.MapRange(); iter.Next(); {
+		entries = append(entries, mapEntry{key: iter.Key(), value: iter.Value()})
+	}
+	slices.SortFunc(entries, func(x, y mapEntry) int {
+		a, b := x.key, y.key
 		ua, ub := a, b
 		for ua.Kind() == reflect.Interface && !ua.IsNil() {
 			ua = ua.Elem()
@@ -378,5 +389,5 @@ func sortedKeys(rv reflect.Value) []reflect.Value {
 		}
 		return strings.Compare(fmt.Sprint(a.Interface()), fmt.Sprint(b.Interface()))
 	})
-	return keys
+	return entries
 }

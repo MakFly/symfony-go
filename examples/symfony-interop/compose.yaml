@@ -1,0 +1,53 @@
+# A Symfony PHP application and a Symfony Go service exchanging messages
+# through the same database. Run it with ./run.sh.
+name: symfony-interop
+
+x-database-url: &database-url "postgresql://app:app@postgres:5432/app?serverVersion=17&charset=utf8"
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      # A throw-away database for the example.
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "app", "-d", "app"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  # The third-party provider the Go service calls.
+  provider:
+    build:
+      context: ../..
+      dockerfile: examples/symfony-interop/go/Dockerfile
+    entrypoint: ["/bin/provider"]
+
+  # bin/console of the Symfony PHP application.
+  php:
+    build: ./php
+    profiles: [tools]
+    environment:
+      DATABASE_URL: *database-url
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # bin/console of the Symfony Go service.
+  go:
+    build:
+      context: ../..
+      dockerfile: examples/symfony-interop/go/Dockerfile
+    profiles: [tools]
+    environment:
+      DATABASE_URL: *database-url
+      APP_SECRET: example-only-0123456789abcdef0123
+      PROVIDER_URL: http://provider:8080/
+      PROVIDER_TOKEN: provider-secret
+    depends_on:
+      postgres:
+        condition: service_healthy
+      provider:
+        condition: service_started

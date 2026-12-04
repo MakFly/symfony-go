@@ -291,7 +291,7 @@ func parseDSNOptions(dsn, prefix string, allowed ...string) (parsedDSN, error) {
 func parseDSNDuration(raw string) (time.Duration, error) {
 	if seconds, err := strconv.ParseInt(raw, 10, 64); err == nil {
 		const maxSeconds = int64(1<<63-1) / int64(time.Second)
-		if seconds > maxSeconds {
+		if seconds > maxSeconds || seconds < -maxSeconds {
 			return 0, fmt.Errorf("duration %q is too large", raw)
 		}
 		return time.Duration(seconds) * time.Second, nil

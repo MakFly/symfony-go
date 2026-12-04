@@ -189,9 +189,9 @@ func (c *Context) cascadeValue(rv reflect.Value, strict bool) {
 			child.cascadeValue(rv.Index(i), false)
 		}
 	case reflect.Map:
-		for _, key := range sortedKeys(rv) {
-			child := &Context{exec: c.exec, object: c.object, path: c.path + "[" + fmt.Sprint(key.Interface()) + "]"}
-			child.cascadeValue(rv.MapIndex(key), false)
+		for _, entry := range sortedEntries(rv) {
+			child := &Context{exec: c.exec, object: c.object, path: c.path + "[" + fmt.Sprint(entry.key.Interface()) + "]"}
+			child.cascadeValue(entry.value, false)
 		}
 	default:
 		if strict {

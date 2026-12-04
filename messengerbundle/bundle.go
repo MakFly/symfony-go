@@ -25,9 +25,11 @@ import (
 	"time"
 
 	"github.com/MakFly/symfony-go/console"
+	"github.com/MakFly/symfony-go/database"
 	"github.com/MakFly/symfony-go/di"
 	"github.com/MakFly/symfony-go/framework"
 	"github.com/MakFly/symfony-go/messenger"
+	"github.com/MakFly/symfony-go/messenger/doctrinetransport"
 )
 
 // BundleName is the name of the bundle, for framework.Requirer.
@@ -63,11 +65,15 @@ type Config struct {
 	transports map[string]string
 	order      []string
 	routes     []func(types *messenger.TypeRegistry, routing *messenger.Routing) error
+	phpClasses []func(serializer *doctrinetransport.Serializer) error
 }
 
 // Transport declares a transport from its DSN: "sync://", "in-memory://",
 // or "file://<directory>" (a durable spool directory; a relative directory
-// is relative to the project). Symfony: transports.
+// is relative to the project), or "doctrine://default?queue_name=…": the
+// messenger_messages table of the application's database, shared with
+// Symfony PHP applications (it needs the DatabaseBundle, and the PHP class
+// of each message: see PHPClass). Symfony: transports.
 func (c *Config) Transport(name, dsn string) {
 	if c.transports == nil {
 		c.transports = map[string]string{}
@@ -92,6 +98,23 @@ func Route[M any](c *Config, transports ...string) {
 }
 
 // Bundle is the MessengerBundle.
+// PHPClass declares the PHP class the message type M travels as on the
+// doctrine:// transports, which share their table with a Symfony PHP
+// application: `App\Message\OrderPaid`. The JSON field names of M must be
+// the property names of that class.
+//
+//	cfg.Transport("go", "doctrine://default?queue_name=go")
+//	messengerbundle.Route[OrderPaid](cfg, "go")
+//	messengerbundle.PHPClass[OrderPaid](cfg, `App\Message\OrderPaid`)
+//
+// On the Symfony side the transport must use the serializer
+// messenger.transport.symfony_serializer. See the doctrinetransport package.
+func PHPClass[M any](c *Config, phpClass string) {
+	c.phpClasses = append(c.phpClasses, func(serializer *doctrinetransport.Serializer) error {
+		return doctrinetransport.Map[M](serializer, phpClass)
+	})
+}
+
 type Bundle struct {
 	configure []func(*Config)
 }
@@ -116,6 +139,12 @@ type runtime struct {
 	order      []string
 	bus        *messenger.MessageBus
 	logger     *slog.Logger
+
+	// The doctrine:// transports need the database, a service that only
+	// exists once the container is built: they are created in Boot.
+	senders    messenger.SenderMap
+	doctrine   map[string]string
+	phpClasses *doctrinetransport.Serializer
 }
 
 // Build implements framework.Bundle.
@@ -146,12 +175,23 @@ func (mb *Bundle) Build(b *di.Builder, k *framework.Kernel) error {
 	lateBus := messenger.BusFunc(func(ctx context.Context, message any, stamps ...messenger.Stamp) (messenger.Envelope, error) {
 		return rt.bus.Dispatch(ctx, message, stamps...)
 	})
+	rt.phpClasses = doctrinetransport.NewSerializer()
+	for _, declare := range cfg.phpClasses {
+		if err := declare(rt.phpClasses); err != nil {
+			return fmt.Errorf("messenger: %w", err)
+		}
+	}
 	serializer := messenger.NewJSONSerializer(types)
 	senders := messenger.SenderMap{}
+	rt.senders, rt.doctrine = senders, map[string]string{}
 	for _, name := range rt.order {
 		dsn := cfg.transports[name]
 		if dsn == "" {
 			return fmt.Errorf("messenger: the transport %q has an empty DSN; is its environment variable defined?", name)
+		}
+		if (doctrinetransport.Factory{}).Supports(dsn) {
+			rt.doctrine[name] = dsn
+			continue
 		}
 		transport, err := messenger.NewTransportFromDSN(projectRelativeDSN(dsn, k.ProjectDir()), messenger.TransportOptions{
 			Name:       name,
@@ -165,7 +205,7 @@ func (mb *Bundle) Build(b *di.Builder, k *framework.Kernel) error {
 		senders[name] = transport
 	}
 	if cfg.FailureTransport != "" {
-		if _, ok := rt.transports[cfg.FailureTransport]; !ok {
+		if _, declared := cfg.transports[cfg.FailureTransport]; !declared {
 			return fmt.Errorf("messenger: the failure transport %q is not a declared transport", cfg.FailureTransport)
 		}
 	}
@@ -193,6 +233,25 @@ func (mb *Bundle) Boot(c *di.Container) error {
 	}
 	if logger, err := di.Get[*slog.Logger](c); err == nil {
 		rt.logger = logger
+	}
+	if len(rt.doctrine) > 0 {
+		db, err := di.Get[*database.DB](c)
+		if err != nil {
+			return fmt.Errorf("messenger: a doctrine:// transport stores its messages in the database of the application: enable the DatabaseBundle: %w", err)
+		}
+		factory := doctrinetransport.Factory{DB: db, Serializer: rt.phpClasses}
+		for _, name := range rt.order {
+			dsn, ok := rt.doctrine[name]
+			if !ok {
+				continue
+			}
+			transport, err := factory.Create(dsn, messenger.TransportOptions{Name: name})
+			if err != nil {
+				return fmt.Errorf("messenger: transport %q: %w", name, err)
+			}
+			rt.transports[name] = transport
+			rt.senders[name] = transport
+		}
 	}
 	handlers, err := di.Tagged[Handler](c, TagHandler)
 	if err != nil {

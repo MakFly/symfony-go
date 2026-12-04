@@ -15,6 +15,9 @@ type temporal struct {
 	formatCode    string
 	dateCode      string
 	timeCode      string
+	// noYearZero rejects the year 0 with the default layout, as PHP's
+	// checkdate() does.
+	noYearZero bool
 }
 
 func (k temporal) validate(ctx *Context, value any) {
@@ -38,7 +41,7 @@ func (k temporal) validate(ctx *Context, value any) {
 		// time.Parse accepts a one-digit hour and fractional seconds for the
 		// default layouts; Symfony does not.
 		code = k.formatCode
-	} else if _, err := time.Parse(layout, s); err != nil {
+	} else if t, err := time.Parse(layout, s); err != nil {
 		code = k.formatCode
 		var parseErr *time.ParseError
 		if errors.As(err, &parseErr) && strings.Contains(parseErr.Message, "out of range") {
@@ -49,6 +52,8 @@ func (k temporal) validate(ctx *Context, value any) {
 				}
 			}
 		}
+	} else if strict && k.noYearZero && t.Year() == 0 {
+		code = k.dateCode
 	}
 	if code == "" {
 		return
@@ -81,6 +86,7 @@ func (c Date) Validate(value any, ctx *Context) {
 		formatCode:    CodeDateInvalidFormat,
 		dateCode:      CodeDateInvalidDate,
 		timeCode:      CodeDateInvalidDate,
+		noYearZero:    true,
 	}.validate(ctx, value)
 }
 

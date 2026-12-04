@@ -1,6 +1,8 @@
 package framework
 
 import (
+	"strings"
+
 	"github.com/MakFly/symfony-go/httpfoundation"
 	"github.com/MakFly/symfony-go/security/csrf"
 )
@@ -42,7 +44,7 @@ func ClearCSRFTokens(r *httpfoundation.Request) {
 	}
 	session := r.Session()
 	for key := range session.All() {
-		if len(key) > len(csrfSessionPrefix) && key[:len(csrfSessionPrefix)] == csrfSessionPrefix {
+		if strings.HasPrefix(key, csrfSessionPrefix) {
 			session.Remove(key)
 		}
 	}

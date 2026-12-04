@@ -515,24 +515,30 @@ func (a *Application) run(ctx context.Context, args []string, stdin io.Reader, s
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	rio := a.setupIO(args, stdin, stdout, stderr, opts)
 
-	if a.countFlag(args, "version") > 0 {
-		rio.out.Writeln(a.LongVersion())
-		return ExitSuccess, nil
-	}
-
+	// The command is resolved first: its own short flags are needed to read
+	// the global ones out of a combined token such as "-fn".
 	name := a.commandName(args)
 	named := name != ""
 	if !named {
 		name = a.defaultCommand
 	}
 	reg, err := a.find(name)
+	var cmdDef *Definition
+	if err == nil {
+		cmdDef = reg.def
+	}
+	rio := a.setupIO(cmdDef, args, stdin, stdout, stderr, opts)
+
+	if a.countFlag(cmdDef, args, "version") > 0 {
+		rio.out.Writeln(a.LongVersion())
+		return ExitSuccess, nil
+	}
 	if err != nil {
 		return a.finish(rio.out, err, "")
 	}
 
-	if a.countFlag(args, "help") > 0 {
+	if a.countFlag(cmdDef, args, "help") > 0 {
 		// "--help" alone describes the default command, as in Symfony.
 		return a.finish(rio.out, a.describeCommand(rio.out, reg.def), "")
 	}
@@ -546,8 +552,9 @@ func (a *Application) run(ctx context.Context, args []string, stdin io.Reader, s
 
 // setupIO builds the output and decides verbosity, decoration and
 // interactivity from the raw arguments and the environment (Symfony:
-// Application::configureIO()).
-func (a *Application) setupIO(args []string, stdin io.Reader, stdout, stderr io.Writer, opts runOptions) *runIO {
+// Application::configureIO()). cmd is the definition of the command about to
+// run, or nil when it is unknown.
+func (a *Application) setupIO(cmd *Definition, args []string, stdin io.Reader, stdout, stderr io.Writer, opts runOptions) *runIO {
 	if opts.getenv == nil {
 		opts.getenv = func(string) string { return "" }
 	}
@@ -560,7 +567,7 @@ func (a *Application) setupIO(args []string, stdin io.Reader, stdout, stderr io.
 
 	out := NewOutput(stdout, stderr, false)
 	switch {
-	case a.countFlag(args, "ansi") > 0:
+	case a.countFlag(cmd, args, "ansi") > 0:
 		out.SetDecorated(true)
 	case a.hasRawToken(args, "--no-ansi"):
 		out.SetDecorated(false)
@@ -589,9 +596,9 @@ func (a *Application) setupIO(args []string, stdin io.Reader, stdout, stderr io.
 	case "3":
 		verbosity = VerbosityDebug
 	}
-	if a.countFlag(args, "quiet") > 0 {
+	if a.countFlag(cmd, args, "quiet") > 0 {
 		verbosity = VerbosityQuiet
-	} else if n := a.countFlag(args, "verbose"); n > 0 {
+	} else if n := a.countFlag(cmd, args, "verbose"); n > 0 {
 		verbosity = min(Verbosity(n), VerbosityDebug)
 	}
 	out.SetVerbosity(verbosity)
@@ -602,7 +609,7 @@ func (a *Application) setupIO(args []string, stdin io.Reader, stdout, stderr io.
 	} else {
 		interactive, _ = terminalInfo(stdin)
 	}
-	if stdin == nil || verbosity == VerbosityQuiet || a.countFlag(args, "no-interaction") > 0 {
+	if stdin == nil || verbosity == VerbosityQuiet || a.countFlag(cmd, args, "no-interaction") > 0 {
 		interactive = false
 	}
 	return &runIO{out: out, stdin: stdin, interactive: interactive}
@@ -611,8 +618,9 @@ func (a *Application) setupIO(args []string, stdin io.Reader, stdout, stderr io.
 // countFlag counts how many times a global flag appears in the raw
 // arguments, before "--". Unlike Symfony's hasParameterOption() it
 // understands combined short flags ("-vn", "-vvv"), because the global
-// options are known before the command is.
-func (a *Application) countFlag(args []string, name string) int {
+// options are known before the command is. The short flags of cmd, when the
+// command is known, are stepped over so that "-fn" reads like "-nf".
+func (a *Application) countFlag(cmd *Definition, args []string, name string) int {
 	target := a.def.optIndex[name]
 	if target == nil {
 		return 0
@@ -633,8 +641,11 @@ func (a *Application) countFlag(args []string, name string) int {
 		}
 		for _, r := range token[1:] {
 			opt := a.def.shortcuts[string(r)]
+			if opt == nil && cmd != nil {
+				opt = cmd.shortcuts[string(r)]
+			}
 			if opt == nil || opt.AcceptsValue() {
-				// A command option, or an option whose value is the rest of
+				// An unknown option, or an option whose value is the rest of
 				// the token: nothing more to read here.
 				break
 			}
@@ -759,6 +770,7 @@ func (a *Application) runCommand(ctx context.Context, reg *registration, args []
 	}
 	in.SetInteractive(rio.interactive)
 	in.SetStream(rio.stdin)
+	in.ctx = ctx
 
 	err = protect(func() error {
 		if cmd, ok := reg.cmd.(Initializer); ok {

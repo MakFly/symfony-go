@@ -124,40 +124,47 @@ func (l *FirewallListener) onRequest(e *httpkernel.RequestEvent) error {
 	}
 	r := e.Request
 	fw := l.firewallFor(r)
-	if fw == nil || fw.Disabled {
+	if fw != nil && fw.Disabled {
+		// Symfony: security: false. No user and no access control.
 		return nil
 	}
-	r.Attributes.Set(FirewallAttribute, fw.name)
 
 	var token *security.Token
-	if !fw.Stateless && l.hasSessionCookie(r) {
-		restored, err := l.restoreToken(r, fw)
-		if err != nil {
-			return err
+	if fw != nil {
+		r.Attributes.Set(FirewallAttribute, fw.name)
+		if !fw.Stateless && l.hasSessionCookie(r) {
+			restored, err := l.restoreToken(r, fw)
+			if err != nil {
+				return err
+			}
+			token = restored
 		}
-		token = restored
-	}
 
-	for _, authenticator := range fw.authenticators {
-		if !authenticator.Supports(r) {
-			continue
+		for _, authenticator := range fw.authenticators {
+			if !authenticator.Supports(r) {
+				continue
+			}
+			resp, authenticated, err := l.authenticate(r, fw, authenticator)
+			if err != nil {
+				return err
+			}
+			if authenticated != nil {
+				token = authenticated
+			}
+			if resp != nil {
+				l.setToken(r, token)
+				e.SetResponse(resp)
+				return nil
+			}
+			break
 		}
-		resp, authenticated, err := l.authenticate(r, fw, authenticator)
-		if err != nil {
-			return err
-		}
-		if authenticated != nil {
-			token = authenticated
-		}
-		if resp != nil {
-			l.setToken(r, token)
-			e.SetResponse(resp)
-			return nil
-		}
-		break
 	}
 	l.setToken(r, token)
 
+	// The rules apply even when no firewall handles the request: nobody can
+	// be authenticated there, so a protected path answers 401 instead of
+	// being served to everyone. (Symfony skips access_control in that case;
+	// failing closed is the safer reading of the same configuration.)
 	for _, rule := range l.config.rules {
 		if !rule.matches(r) {
 			continue

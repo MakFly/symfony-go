@@ -28,8 +28,8 @@ func (c All) Validate(value any, ctx *Context) {
 			ctx.element(rv.Index(i), "["+strconv.Itoa(i)+"]", c.Constraints)
 		}
 	case reflect.Map:
-		for _, key := range sortedKeys(rv) {
-			ctx.element(rv.MapIndex(key), "["+fmt.Sprint(key.Interface())+"]", c.Constraints)
+		for _, entry := range sortedEntries(rv) {
+			ctx.element(entry.value, "["+fmt.Sprint(entry.key.Interface())+"]", c.Constraints)
 		}
 	default:
 		ctx.unexpected("All", "a slice, an array or a map", value)

@@ -94,8 +94,12 @@ func (o *Output) WritelnAt(level Verbosity, lines ...string) {
 	if len(lines) == 0 {
 		lines = []string{""}
 	}
+	// One lock for the whole call: the lines of a block or a table must not be
+	// interleaved with what other goroutines write.
+	o.s.mu.Lock()
+	defer o.s.mu.Unlock()
 	for _, line := range lines {
-		o.write(level, line, true)
+		o.writeLocked(level, line, true)
 	}
 }
 
@@ -112,6 +116,11 @@ func (o *Output) WriteRaw(s string) {
 func (o *Output) write(level Verbosity, s string, newline bool) {
 	o.s.mu.Lock()
 	defer o.s.mu.Unlock()
+	o.writeLocked(level, s, newline)
+}
+
+// writeLocked must be called with o.s.mu held.
+func (o *Output) writeLocked(level Verbosity, s string, newline bool) {
 	if o.s.verbosity < level {
 		return
 	}

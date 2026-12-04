@@ -10,6 +10,11 @@ A Go web framework that does for Symfony what [Laravel Go](https://laravel.com/b
 > [!NOTE]
 > This is an unofficial project. It is not affiliated with, endorsed by or sponsored by Symfony SAS.
 
+> [!WARNING]
+> Experimental, pre-1.0 software: APIs change between minor versions, and it has not been audited. Read the [limitations](#limitations) before putting it in front of users.
+
+It is meant as the Go companion of a Symfony PHP application rather than its replacement: the PHP monolith keeps the business rules, and services written with Symfony Go take the work that waits on the network — payment providers, e-mail, webhooks — exchanging messages with it through Symfony Messenger. [`examples/symfony-interop`](examples/symfony-interop) runs both sides together.
+
 ## Table of contents
 
 - [Principles](#principles)
@@ -19,6 +24,7 @@ A Go web framework that does for Symfony what [Laravel Go](https://laravel.com/b
 - [Request lifecycle](#request-lifecycle)
 - [Symfony to Symfony Go](#symfony-to-symfony-go)
 - [What is included](#what-is-included)
+- [Working with a Symfony PHP application](#working-with-a-symfony-php-application)
 - [Benchmark](#benchmark)
 - [Limitations](#limitations)
 - [Development](#development)
@@ -275,6 +281,9 @@ The same as HttpKernel, with typed events. Numbers are listener priorities.
 | `Voter`, `isGranted()`, `denyAccessUnlessGranted()` | `security.NewVoter[T]`, `c.IsGranted`, `c.DenyAccessUnlessGranted` |
 | `#[AsMessageHandler]`, `MessageBusInterface` | `messengerbundle.Handler`, `messenger.Bus` |
 | `MESSENGER_TRANSPORT_DSN`, `messenger:consume` | `cfg.Transport("async", dsn)`, `messenger:consume` |
+| `doctrine://default?queue_name=…` transport | identical: same table, same message format (see below) |
+| `HttpClientInterface`, `retry_failed`, `MockHttpClient` | `httpclient.Client`, `httpclient.WithRetry`, `httpclient.MockTransport` |
+| `framework.trusted_hosts` | `cfg.TrustedHosts` |
 | `WebTestCase`, `KernelBrowser`, `loginUser()` | `framework.BootTest`, `browserkit.Client`, `securitybundle.LoginUser` |
 | `.env`, `.env.local`, `.env.$APP_ENV` | identical, same precedence |
 | `symfony new` | `symfony-go new` |
@@ -294,6 +303,8 @@ The same as HttpKernel, with typed events. Numbers are listener priorities.
 | `validator` | about forty constraints, with Symfony's messages and codes | Validator |
 | `security` (+ `passwordhasher`, `csrf`) | users, roles, voters, PBKDF2 hashing, CSRF tokens | Security Core, PasswordHasher, Security CSRF |
 | `messenger` | bus, handlers, middleware, `sync`, `in-memory` and `file` transports, worker, retries | Messenger |
+| `messenger/doctrinetransport` | transport on Symfony's `messenger_messages` table, in Symfony's JSON format (PostgreSQL, SQLite) | Doctrine Messenger bridge, `symfony_serializer` |
+| `httpclient` | client for calling other services: timeout, size limit, errors for 4xx/5xx, retries, circuit breaker, mock transport | HttpClient |
 | `database` | connection from `DATABASE_URL`, transactions, generic repositories, migrations (SQLite, PostgreSQL, MySQL) | Doctrine DBAL, Migrations, and part of the ORM |
 | `framework` | Kernel, FrameworkBundle (HTTP core), `AbstractController`, error pages, commands | FrameworkBundle |
 | `templatingbundle` | `Render`, `path`/`url`/`asset` functions, `app` variable, extensions | TwigBundle |
@@ -305,6 +316,57 @@ The same as HttpKernel, with typed events. Numbers are listener priorities.
 | `skeleton`, `cmd/symfony-go` | application skeleton and installer | symfony/skeleton, Symfony CLI |
 
 Commands of the FrameworkBundle: `about`, `debug:router`, `router:match`, `debug:container`, `debug:event-dispatcher`, `lint:container`, `server:start`, `secret:generate`. Bundles add `lint:templates`, `migrations:migrate`, `migrations:status`, `migrations:rollback`, `messenger:consume`, `messenger:stats`, `messenger:failed:retry`.
+
+## Working with a Symfony PHP application
+
+A Symfony Go service and a Symfony PHP application that share a database can send messages to each other: the `doctrine://` transport of Symfony Go reads and writes the `messenger_messages` table of Symfony's Doctrine transport, with the same claiming query and the same message format.
+
+```
+  ┌───────────────┐   OrderPaid     ┌──────────────────────┐                ┌──────────────┐
+  │               │ ──────────────► │  messenger_messages  │ ─────────────► │              │      ┌────────────┐
+  │  Symfony PHP  │                 │   queue_name = go    │                │  Symfony Go  │ ───► │  provider  │
+  │               │                 ├──────────────────────┤                │              │ HTTP └────────────┘
+  │               │ ◄────────────── │   queue_name = php   │ ◄───────────── │              │
+  └───────────────┘   ReceiptSent   └──────────────────────┘                └──────────────┘
+```
+
+On the PHP side, the transports use the JSON serializer (the default one writes PHP's own format, which only PHP reads):
+
+```yaml
+# config/packages/messenger.yaml
+framework:
+    messenger:
+        transports:
+            go:
+                dsn: 'doctrine://default?queue_name=go'
+                serializer: messenger.transport.symfony_serializer
+        routing:
+            App\Message\OrderPaid: go
+```
+
+On the Go side, each message type declares the PHP class it travels as, and its JSON names are the PHP property names:
+
+```go
+type OrderPaid struct {
+	OrderID int    `json:"orderId"`
+	Email   string `json:"email"`
+}
+
+messengerbundle.New(func(cfg *messengerbundle.Config) {
+	cfg.Transport("go", "doctrine://default?queue_name=go")
+	messengerbundle.PHPClass[OrderPaid](cfg, `App\Message\OrderPaid`)
+})
+```
+
+Then `bin/console messenger:consume go` handles what PHP dispatched. A handler that calls a third party uses `httpclient`, which retries what is safe to retry and stops calling a service that is down:
+
+```go
+resp, err := provider.Post(ctx, "receipts", httpclient.JSON(payload), httpclient.IdempotencyKey(orderID))
+```
+
+[`examples/symfony-interop`](examples/symfony-interop) is this scenario with a real Symfony application built from the official skeleton, a Go service and a stand-in provider; `./run.sh` runs it and checks the outcome, and the CI runs it on every push.
+
+Delivery is at least once: a handler must tolerate being run twice. A message sent inside `db.Transaction` is stored if and only if the transaction commits.
 
 ## Benchmark
 
@@ -379,11 +441,13 @@ The full method, the tables for 1, 64 and 256 connections and the raw output of 
 ## Limitations
 
 - **`database` is a mapper, not an ORM**: no unit of work, no identity map, no lazy loading, no relation handling, no composite keys. Reading a related entity is a second, explicit query.
-- **Only SQLite is tested against a real database.** The SQL generated for PostgreSQL and MySQL is checked by unit tests, not executed on a server. On MySQL, a migration that fails halfway stays partially applied (DDL is not transactional there).
+- **SQLite and PostgreSQL are tested against a real database, MySQL is not.** The SQL generated for MySQL is checked by unit tests, not executed on a server; there, a migration that fails halfway stays partially applied (DDL is not transactional).
+- **Code review**: the security, validation and messaging code has been reviewed once, with fixes; the review of `console` was only partial. Nothing has had an independent audit.
 - **Missing components**: Form, Translation, Mailer, Cache, Serializer, HttpClient, Scheduler, Workflow, the profiler and debug toolbar, `make:*` commands.
-- **Security**: no "remember me", no login throttling, no impersonation (`switch_user`). Put a rate limiter in front of the login endpoint.
+- **Security**: no "remember me", no login throttling, no impersonation (`switch_user`). Put a rate limiter in front of the login endpoint. Logout answers any request to its path, without CSRF token, as Symfony does by default.
 - **Sessions**: no locking; two concurrent requests from the same visitor overwrite each other, the last one saved wins.
-- **Messenger**: the only durable transport is a local directory (`file://`); no AMQP, Redis or database transport.
+- **Messenger**: the durable transports are a local directory (`file://`) and the database (`doctrine://`, PostgreSQL and SQLite); no AMQP nor Redis. A handler slower than the redelivery timeout (one hour by default) gets its message delivered a second time: there is no keep-alive.
+- **HttpClient**: responses are read entirely in memory, there is no streaming and no multiplexing.
 - **Templates**: the syntax is that of `html/template`, not Twig (no `|` filters, no `parent()`).
 - **Hashing**: PBKDF2-SHA256 only, because bcrypt and argon2 are not in the standard library.
 - **Container**: it relies on reflection; a wiring mistake shows up at boot, not at compile time.
@@ -406,12 +470,20 @@ gofmt -l .                                      # no output expected
 go vet ./...
 go test -race ./...                             # downloads the SQLite driver on the first run
 go test -short ./...                            # offline: skips the generated application
-(cd database/sqlitetest && go test -race ./...) # the data layer against a real SQLite
+(cd database/sqlitetest && go test -race ./...) # the data layer and the doctrine transport against a real SQLite
+```
+
+Against PostgreSQL, with a throw-away server:
+
+```sh
+docker run -d --name sfgo-pg -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:55432:5432 postgres:17-alpine
+(cd database/pgtest && TEST_POSTGRES_URL=postgresql://postgres:postgres@127.0.0.1:55432/postgres go test -race ./...)
+examples/symfony-interop/run.sh                 # both frameworks, end to end (Docker)
 ```
 
 The test of `skeleton` installs an application in a temporary directory, then runs `go mod tidy`, `go vet`, `go test` and the migration commands in it: a generated application is verified on every run.
 
-`database/sqlitetest` is a separate Go module: it needs a driver, which the framework module must not ship.
+`database/sqlitetest` and `database/pgtest` are separate Go modules: they need a driver, which the framework module must not ship.
 
 Two scripts verify the distribution without publishing anything:
 

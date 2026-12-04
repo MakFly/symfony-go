@@ -2,6 +2,7 @@ package console
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ type Input struct {
 	interactive bool
 	reader      *bufio.Reader
 	stream      io.Reader
+	ctx         context.Context // context of the run, nil outside an Application
 }
 
 // optionValue is the state of an option given on the command line.
@@ -293,7 +295,7 @@ func (in *Input) readLine() (string, error) {
 	if in == nil || in.reader == nil {
 		return "", ErrMissingInput
 	}
-	line, err := in.reader.ReadString('\n')
+	line, err := in.readString()
 	if err != nil {
 		if !errors.Is(err, io.EOF) {
 			return "", fmt.Errorf("console: reading the answer: %w", err)
@@ -303,6 +305,37 @@ func (in *Input) readLine() (string, error) {
 		}
 	}
 	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// readString reads the stream up to the next newline, or until the context
+// of the run ends. A caller that turns SIGINT into a cancellation (see
+// signal.NotifyContext) no longer gets the process killed by Ctrl-C, and a
+// read on a terminal cannot be interrupted: without this a pending question
+// would wait for Enter and then be answered with its default.
+func (in *Input) readString() (string, error) {
+	if in.ctx == nil || in.ctx.Done() == nil {
+		return in.reader.ReadString('\n')
+	}
+	if err := in.ctx.Err(); err != nil {
+		// Nothing is read after a cancellation: the read abandoned below may
+		// still be using the reader.
+		return "", err
+	}
+	type result struct {
+		line string
+		err  error
+	}
+	reader, done := in.reader, make(chan result, 1)
+	go func() {
+		line, err := reader.ReadString('\n')
+		done <- result{line, err}
+	}()
+	select {
+	case read := <-done:
+		return read.line, read.err
+	case <-in.ctx.Done():
+		return "", in.ctx.Err()
+	}
 }
 
 func (in *Input) mustArgument(name string) *Argument {

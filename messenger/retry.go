@@ -77,9 +77,15 @@ func (s *multiplierRetryStrategy) IsRetryable(env Envelope, _ error) bool {
 }
 
 func (s *multiplierRetryStrategy) WaitingTime(env Envelope, _ error) time.Duration {
+	if s.delay == 0 {
+		// Not 0 × +Inf, which is NaN, once the power overflows.
+		return 0
+	}
 	retries := max(RetryCount(env), 0)
 	wait := float64(s.delay) * math.Pow(s.multiplier, float64(retries))
-	if s.jitter > 0 {
+	// An overflowed wait gets no jitter: +Inf − Inf is NaN, which would
+	// escape the cap below.
+	if s.jitter > 0 && !math.IsInf(wait, 0) {
 		wait += wait * s.jitter * (2*s.random() - 1)
 	}
 	if s.maxDelay > 0 && wait > float64(s.maxDelay) {

@@ -281,6 +281,11 @@ func (c URL) Validate(value any, ctx *Context) {
 
 // host returns the host of the URL s, and whether s is a valid URL.
 func (c URL) host(s string) (string, bool) {
+	// regexp reads an invalid byte as U+FFFD, a symbol that \pS accepts; PCRE
+	// in UTF-8 mode fails on it.
+	if !utf8.ValidString(s) {
+		return "", false
+	}
 	rest, relative := strings.CutPrefix(s, "//")
 	if !relative || !c.RelativeProtocol {
 		scheme, after, found := strings.Cut(s, "://")
@@ -574,7 +579,9 @@ type JSON struct {
 // Validate implements [Constraint].
 func (c JSON) Validate(value any, ctx *Context) {
 	s, ok := text(ctx, "JSON", value, nil)
-	if !ok || json.Valid([]byte(s)) {
+	// encoding/json accepts invalid UTF-8 in strings; JSON text is UTF-8 and
+	// PHP's parser rejects it.
+	if !ok || json.Valid([]byte(s)) && utf8.ValidString(s) {
 		return
 	}
 	ctx.BuildViolation(messageOr(c.Message, "This value should be valid JSON.")).

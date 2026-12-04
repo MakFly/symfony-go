@@ -37,8 +37,18 @@ func (k comparison) validate(ctx *Context, value, compared any, message string) 
 	}
 	cv, ok := indirectValue(compared)
 	if !ok {
-		// A nil pointer, typically an optional field of the same struct:
-		// there is nothing to compare with.
+		// A nil pointer, typically an optional field of the same struct.
+		// There is nothing to order against; but a value is never equal to
+		// nothing, or omitting the field compared with (a password
+		// confirmation) would switch the check off.
+		if k.equality && !k.accept(ordUnordered) {
+			ctx.BuildViolation(messageOr(message, k.message)).
+				SetParameter("{{ value }}", FormatValue(value)).
+				SetParameter("{{ compared_value }}", FormatValue(nil)).
+				SetParameter("{{ compared_value_type }}", "null").
+				SetCode(k.code).
+				Add()
+		}
 		return
 	}
 	ord, ordered := compareValues(rv, cv)
@@ -68,8 +78,9 @@ func (k comparison) validate(ctx *Context, value, compared any, message string) 
 // anything else with reflect.DeepEqual. Null is ignored.
 //
 // Value may be read from the struct being validated, which replaces Symfony's
-// propertyPath option: EqualTo{Value: s.Password}. A nil pointer Value
-// disables the constraint.
+// propertyPath option: EqualTo{Value: s.Password}. A nil pointer Value is
+// equal to nothing: the constraint fails, as it does in Symfony when the
+// compared property is null.
 //
 // Symfony: Assert\EqualTo.
 type EqualTo struct {
@@ -134,7 +145,19 @@ func validateIdentity(ctx *Context, name string, value, compared any, want bool,
 		return
 	}
 	cv, ok := indirectValue(compared)
-	if !ok || identical(rv, cv) == want {
+	if !ok {
+		// A nil pointer: a value is never identical to nothing.
+		if want {
+			ctx.BuildViolation(message).
+				SetParameter("{{ value }}", FormatValue(value)).
+				SetParameter("{{ compared_value }}", FormatValue(nil)).
+				SetParameter("{{ compared_value_type }}", "null").
+				SetCode(code).
+				Add()
+		}
+		return
+	}
+	if identical(rv, cv) == want {
 		return
 	}
 	ctx.BuildViolation(message).

@@ -1,0 +1,21 @@
+framework:
+    messenger:
+        failure_transport: failed
+
+        transports:
+            # Consumed by the Symfony Go service. The JSON serializer is what
+            # makes the messages readable outside of PHP: the default one
+            # writes PHP's own serialization format.
+            go:
+                dsn: 'doctrine://default?queue_name=go'
+                serializer: messenger.transport.symfony_serializer
+            # Written by the Symfony Go service, consumed here.
+            php:
+                dsn: 'doctrine://default?queue_name=php'
+                serializer: messenger.transport.symfony_serializer
+            failed:
+                dsn: 'doctrine://default?queue_name=failed'
+                serializer: messenger.transport.symfony_serializer
+
+        routing:
+            App\Message\OrderPaid: go

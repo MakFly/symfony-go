@@ -173,6 +173,11 @@ func TestMisconfigurationStopsTheBoot(t *testing.T) {
 		"unknown failure transport": {func(cfg *messengerbundle.Config) { cfg.FailureTransport = "failed" }, "not a declared transport"},
 		"empty transport dsn":       {func(cfg *messengerbundle.Config) { cfg.Transport("async", "") }, "empty DSN"},
 		"unknown transport scheme":  {func(cfg *messengerbundle.Config) { cfg.Transport("async", "amqp://guest:guest@localhost") }, `transport "async"`},
+		"doctrine without database": {func(cfg *messengerbundle.Config) { cfg.Transport("go", "doctrine://default?queue_name=go") }, "enable the DatabaseBundle"},
+		"PHP class mapped twice": {func(cfg *messengerbundle.Config) {
+			messengerbundle.PHPClass[sendEmail](cfg, `App\Message\SendEmail`)
+			messengerbundle.PHPClass[auditLog](cfg, `App\Message\SendEmail`)
+		}, "already mapped"},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {

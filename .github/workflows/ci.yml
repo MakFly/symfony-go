@@ -196,12 +196,14 @@ jobs:
         run: scripts/e2e-published.sh
 
   interop:
-    name: Symfony PHP and Symfony Go together (${{ matrix.db }})
+    name: Symfony ${{ matrix.symfony || 'latest' }} and Symfony Go together (${{ matrix.db }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         db: [postgres, mysql]
+        # The LTS, and the latest stable version (empty).
+        symfony: ["7.4", ""]
     steps:
       - uses: actions/checkout@v7
       # A real Symfony application and a Symfony Go service exchanging
@@ -209,21 +211,22 @@ jobs:
       - run: examples/symfony-interop/run.sh
         env:
           DB: ${{ matrix.db }}
+          SYMFONY: ${{ matrix.symfony }}
 
   transports-interop:
-    name: Symfony PHP and Symfony Go through ${{ matrix.name }}
+    name: Symfony ${{ matrix.symfony || 'latest' }} and Symfony Go through ${{ matrix.transport }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: Redis
-            script: messenger/redistransport/interop/run.sh
-          - name: RabbitMQ
-            script: messenger/amqptransport/interop/run.sh
+        transport: [redis, amqp]
+        # The LTS, and the latest stable version (empty).
+        symfony: ["7.4", ""]
     steps:
       - uses: actions/checkout@v7
       # A real Symfony application and a Symfony Go program exchanging
       # messages through the broker, in Docker.
-      - run: ${{ matrix.script }}
+      - run: messenger/${{ matrix.transport }}transport/interop/run.sh
+        env:
+          SYMFONY: ${{ matrix.symfony }}

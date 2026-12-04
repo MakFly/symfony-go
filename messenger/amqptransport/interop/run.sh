@@ -14,6 +14,11 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# SYMFONY=7.4 builds the PHP application on that version of Symfony instead
+# of the latest stable one.
+SYMFONY=${SYMFONY:-}
+export SYMFONY_CONSTRAINT=${SYMFONY:+$SYMFONY.*}
+
 LOG=$(mktemp)
 compose() { docker compose --progress quiet --profile tools "$@"; }
 # Every command's output is kept, to look for PRECONDITION_FAILED at the end.
@@ -69,6 +74,16 @@ trap cleanup EXIT
 
 step "Building the images and starting RabbitMQ"
 compose build --quiet
+# Which Symfony the image really holds: read from the application itself, so
+# that the result is never attributed to a version that was not run.
+symfony_version=$(compose run --rm -T --no-deps php --version | head -n 1)
+printf '  %s\n' "$symfony_version"
+if [ -n "$SYMFONY" ]; then
+    case "$symfony_version" in
+        "Symfony v$SYMFONY."* | "Symfony $SYMFONY."*) ;;
+        *) printf '\nFAIL: asked for Symfony %s, the image holds "%s"\n' "$SYMFONY" "$symfony_version" >&2; exit 1 ;;
+    esac
+fi
 compose down --volumes --remove-orphans >/dev/null 2>&1 || true
 fresh_broker
 

@@ -23,6 +23,7 @@ It needs Docker. The first run builds the images, which takes a few minutes.
 ```sh
 ./run.sh             # runs the scenario on PostgreSQL, checks every step, tears down
 DB=mysql ./run.sh    # the same on MySQL
+SYMFONY=7.4 ./run.sh # against Symfony 7.4 instead of the latest stable version
 KEEP=1 ./run.sh      # leaves the containers up
 ```
 

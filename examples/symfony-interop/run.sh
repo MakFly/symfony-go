@@ -9,9 +9,15 @@
 #
 #   ./run.sh               run on PostgreSQL and tear down
 #   DB=mysql ./run.sh      run on MySQL
+#   SYMFONY=7.4 ./run.sh   build the PHP application on Symfony 7.4
 #   KEEP=1 ./run.sh        leave the containers up to look around
 set -euo pipefail
 cd "$(dirname "$0")"
+
+# SYMFONY=7.4 builds the PHP application on that version of Symfony instead
+# of the latest stable one.
+SYMFONY=${SYMFONY:-}
+export SYMFONY_CONSTRAINT=${SYMFONY:+$SYMFONY.*}
 
 DB=${DB:-postgres}
 case "$DB" in
@@ -57,6 +63,16 @@ trap cleanup EXIT
 
 step "Building and starting, on $DB"
 compose build --quiet
+# Which Symfony the image really holds: read from the application itself, so
+# that the result is never attributed to a version that was not run.
+symfony_version=$(compose run --rm -T --no-deps php --version | head -n 1)
+printf '  %s\n' "$symfony_version"
+if [ -n "$SYMFONY" ]; then
+    case "$symfony_version" in
+        "Symfony v$SYMFONY."* | "Symfony $SYMFONY."*) ;;
+        *) printf '\nFAIL: asked for Symfony %s, the image holds "%s"\n' "$SYMFONY" "$symfony_version" >&2; exit 1 ;;
+    esac
+fi
 compose down --volumes --remove-orphans >/dev/null 2>&1 || true
 compose up -d --wait database provider >/dev/null
 sql "CREATE TABLE order_receipts (order_id INT PRIMARY KEY, receipt_id VARCHAR(64) NOT NULL)" >/dev/null

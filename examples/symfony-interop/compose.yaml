@@ -30,7 +30,11 @@ services:
 
   # bin/console of the Symfony PHP application.
   php:
-    build: ./php
+    build:
+      context: ./php
+      args:
+        # SYMFONY=7.4 ./run.sh builds the application on Symfony 7.4.
+        SYMFONY_VERSION: ${SYMFONY_CONSTRAINT:-}
     profiles: [tools]
     environment:
       DATABASE_URL: *database-url

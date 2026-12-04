@@ -59,7 +59,7 @@ The script downloads the binary of the latest release (macOS and Linux, amd64 an
 
 | Variable | Effect |
 |---|---|
-| `SYMFONY_GO_VERSION=v0.1.4` | Install a specific version instead of the latest one |
+| `SYMFONY_GO_VERSION=v0.1.5` | Install a specific version instead of the latest one |
 | `SYMFONY_GO_INSTALL_DIR=/usr/local/bin` | Install somewhere else than `~/.local/bin` |
 
 Create an application. This needs Go 1.26 or later, and network access to download the framework and the SQLite driver:
@@ -468,7 +468,7 @@ The full method, the tables for 1, 64 and 256 connections and the raw output of 
 - **Security**: no "remember me", no login throttling, no impersonation (`switch_user`). Put a rate limiter in front of the login endpoint. Logout answers any request to its path, without CSRF token, as Symfony does by default.
 - **Sessions**: no locking; two concurrent requests from the same visitor overwrite each other, the last one saved wins.
 - **Messenger**: delivery is at least once on every transport, so a handler must tolerate being run twice. A worker that dies keeps its message until the transport's redelivery timeout; a handler that is merely slow keeps it through keep-alives, on by default (file, database, Redis).
-- **Compatibility with Symfony is checked against Symfony 8.1**, the version the examples install. The transports were written from the 7.4 sources, whose stored formats are the same, but no 7.4 application was run against them.
+- **Compatibility with Symfony is checked against two versions**: 7.4, the long-term support release, and the latest stable one (8.1 at the time of writing), with a real application of each on every transport. Older versions were not run.
 - **Redis transport**: a single server only — no Sentinel, no Cluster — and only the PHP serializer of phpredis or none. Each worker needs its own consumer name: Go generates one, PHP workers must set the `consumer` option themselves.
 - **AMQP transport**: configured from the DSN only, and it refuses the Symfony options it does not support (exchange bindings and flags, queue flags, `persistent`, the read, write and RPC timeouts, `sasl_method`). Delays are capped at about 48 days, RabbitMQ's limit, and a handler slower than the broker's `consumer_timeout` has its message delivered again: AMQP has no keep-alive.
 - **HttpClient**: responses are read entirely in memory, there is no streaming and no multiplexing.
@@ -508,6 +508,7 @@ docker run -d --name sfgo-mysql -e MYSQL_ROOT_PASSWORD=root -p 127.0.0.1:53306:3
 
 examples/symfony-interop/run.sh                 # both frameworks, end to end, on PostgreSQL (Docker)
 DB=mysql examples/symfony-interop/run.sh        # the same on MySQL
+SYMFONY=7.4 examples/symfony-interop/run.sh     # against Symfony 7.4 instead of the latest stable version
 ```
 
 The Redis and RabbitMQ transports, against real servers and against a real Symfony application:
@@ -521,6 +522,8 @@ docker run -d --name sfgo-rabbit -p 127.0.0.1:55672:5672 rabbitmq:4-management-a
 (cd messenger/amqptransport && TEST_AMQP_URL=amqp://guest:guest@127.0.0.1:55672/ go test -race ./...)
 messenger/amqptransport/interop/run.sh
 ```
+
+Each of these scripts takes `SYMFONY=7.4` too, prints the version of Symfony the PHP image really holds, and fails if it is not the one asked for.
 
 The test of `skeleton` installs an application in a temporary directory, then runs `go mod tidy`, `go vet`, `go test` and the migration commands in it: a generated application is verified on every run.
 
@@ -542,6 +545,12 @@ What each version brought, most recent first. The binaries and their checksums a
 ### Unreleased
 
 Nothing yet.
+
+### v0.1.5 — 4 December 2026
+
+No change in the framework: `messenger/amqptransport` stays at v0.1.4.
+
+- **Symfony 7.4**: the examples and the transport checks run against a real Symfony 7.4 application as well as the latest stable version (`SYMFONY=7.4 ./run.sh`), in the CI too. No change was needed in the transports.
 
 ### v0.1.4 — 4 December 2026
 

@@ -75,10 +75,12 @@ jobs:
         include:
           - name: MySQL 8.4
             image: mysql:8.4
-            health: mysql -h127.0.0.1 -uroot -proot -e "SELECT 1"
+            # Through TCP, and without quotes: the command is itself
+            # passed quoted to docker.
+            health: mysqladmin ping -h127.0.0.1 -uroot -proot
           - name: MariaDB 11
             image: mariadb:11
-            health: mariadb -h127.0.0.1 -uroot -proot -e "SELECT 1"
+            health: mariadb-admin ping -h127.0.0.1 -uroot -proot
     services:
       mysql:
         image: ${{ matrix.image }}

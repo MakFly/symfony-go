@@ -66,11 +66,57 @@ type Setupable interface {
 	Setup(ctx context.Context) error
 }
 
+// Keepaliver is implemented by receivers whose reservation of a message
+// expires: Keepalive tells the transport that the envelope, returned by Get
+// and neither acknowledged nor rejected yet, is still being handled, so that
+// it is not delivered to another worker meanwhile. It returns an error
+// wrapping ErrMessageNotFound when the reservation is already lost (the
+// message was acknowledged, or redelivered after its timeout).
+//
+// The worker calls it periodically while a message is being handled (see
+// WithKeepalive): the transport's redelivery timeout must be longer than that
+// interval for the keep-alive to have any effect.
+//
+// Symfony: KeepaliveReceiverInterface.
+type Keepaliver interface {
+	Keepalive(ctx context.Context, env Envelope) error
+}
+
 // RawSender is implemented by senders able to store a payload they cannot
 // decode. The worker uses it to park an UndecodableMessage in the failure
 // transport instead of dropping it; reason says why decoding failed.
+//
+// A sender that can also remember which transport the payload came from
+// implements RawMessageSender, which the worker prefers.
+//
+// A payload stored this way must come back from Get, as the Payload of an
+// UndecodableMessage, unchanged — or at least unchanged after one more round
+// trip, not wrapped again each time: the worker recognizes a payload
+// circulating between a failure transport and itself by its content.
 type RawSender interface {
 	SendRaw(ctx context.Context, payload []byte, reason string) error
+}
+
+// RawMessage is a payload that could not be decoded, on its way to the
+// failure transport.
+type RawMessage struct {
+	// Payload is the raw payload, as the receiver returned it in its
+	// UndecodableMessage.
+	Payload []byte
+	// Reason says why decoding failed.
+	Reason string
+	// OriginalReceiverName is the transport the message was received from
+	// before it failed. It must come back as a SentToFailureTransportStamp
+	// when the message is received from the failure transport, decodable or
+	// not, so that a replay handles it as on that transport (FromTransport).
+	OriginalReceiverName string
+}
+
+// RawMessageSender is a RawSender that keeps the origin of the payload. The
+// worker uses SendRawMessage when the failure transport implements it, and
+// SendRaw otherwise.
+type RawMessageSender interface {
+	SendRawMessage(ctx context.Context, raw RawMessage) error
 }
 
 // UndecodableMessage is the message of an envelope whose payload a receiver
@@ -94,6 +140,10 @@ var (
 	_ RawSender      = (*InMemoryTransport)(nil)
 	_ RawSender      = (*FileTransport)(nil)
 	_ Setupable      = (*FileTransport)(nil)
+	_ Keepaliver     = (*FileTransport)(nil)
+
+	_ RawMessageSender = (*InMemoryTransport)(nil)
+	_ RawMessageSender = (*FileTransport)(nil)
 )
 
 // ErrMessageNotFound is returned by Ack and Reject for an envelope the

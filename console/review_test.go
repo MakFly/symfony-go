@@ -212,6 +212,25 @@ func TestGlobalFlagAfterCommandFlagInShortCluster(t *testing.T) {
 	}
 }
 
+// A hyperlink ends with the string terminator ESC + "\". Unescaping the
+// rendered output as a whole turned that backslash and a literal "<" or ">"
+// right after the link into "\<", dropping the backslash: the terminal then
+// never sees the end of the link sequence and swallows the text that follows.
+func TestFormatterHyperlinkFollowedByAngleBracket(t *testing.T) {
+	f := NewFormatter(true)
+	tests := []struct{ in, want string }{
+		{"<href=https://x>link</><World>", "\x1b]8;;https://x\x1b\\link\x1b]8;;\x1b\\<World>"},
+		{"<href=https://x>link</>> b", "\x1b]8;;https://x\x1b\\link\x1b]8;;\x1b\\> b"},
+		{`<href=https://x>link</>\<info>`, "\x1b]8;;https://x\x1b\\link\x1b]8;;\x1b\\<info>"},
+		{`<href=https://x>\<b\></>`, "\x1b]8;;https://x\x1b\\<b>\x1b]8;;\x1b\\"},
+	}
+	for _, tt := range tests {
+		if got := f.Format(tt.in); got != tt.want {
+			t.Errorf("Format(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
 // promptWatcher is an output stream that tells when a question prompt has
 // been written.
 type promptWatcher struct {

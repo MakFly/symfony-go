@@ -27,8 +27,8 @@ func TestLength(t *testing.T) {
 	runCases(t, []testCase{
 		{name: "nil is ignored", value: nil, constraint: validator.Length{Min: 3}},
 		{name: "nil pointer is ignored", value: (*string)(nil), constraint: validator.Length{Min: 3}},
-		{name: "empty string is ignored", value: "", constraint: validator.Length{Min: 3}},
-		{name: "pointer to empty string is ignored", value: ptr(""), constraint: validator.Length{Min: 3}},
+		{name: "empty string is measured", value: "", constraint: validator.Length{Min: 3}, want: tooShort},
+		{name: "pointer to empty string is measured", value: ptr(""), constraint: validator.Length{Min: 3}, want: tooShort},
 		{name: "min boundary", value: "abc", constraint: validator.Length{Min: 3}},
 		{
 			name: "below min", value: "ab", constraint: validator.Length{Min: 3},

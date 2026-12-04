@@ -1,0 +1,27 @@
+framework:
+    messenger:
+        failure_transport: failed
+
+        transports:
+            # Consumed by the Symfony Go application. The Symfony serializer
+            # is what makes the messages readable outside of PHP.
+            to_go:
+                dsn: '%env(AMQP_URL)%/%%2f/to_go'
+                serializer: messenger.transport.symfony_serializer
+            # Written by the Symfony Go application, consumed here.
+            from_go:
+                dsn: '%env(AMQP_URL)%/%%2f/from_go'
+                serializer: messenger.transport.symfony_serializer
+                retry_strategy:
+                    max_retries: 3
+                    delay: 1000
+                    multiplier: 1
+                    jitter: 0
+            failed:
+                dsn: '%env(AMQP_URL)%/%%2f/failed'
+                serializer: messenger.transport.symfony_serializer
+
+        routing:
+            App\Message\OrderPaid: to_go
+            App\Message\NotForGo: to_go
+            App\Message\ReceiptSent: from_go

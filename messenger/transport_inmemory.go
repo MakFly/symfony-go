@@ -107,18 +107,27 @@ func (t *InMemoryTransport) Send(ctx context.Context, env Envelope) (Envelope, e
 // UndecodableMessage, unless the transport has a serializer that decodes it.
 // It implements RawSender.
 func (t *InMemoryTransport) SendRaw(ctx context.Context, payload []byte, reason string) error {
+	return t.SendRawMessage(ctx, RawMessage{Payload: payload, Reason: reason})
+}
+
+// SendRawMessage is SendRaw keeping the origin of the payload: the envelope
+// it queues carries a SentToFailureTransportStamp naming
+// raw.OriginalReceiverName, unless the decoded payload already has one. It
+// implements RawMessageSender.
+func (t *InMemoryTransport) SendRawMessage(ctx context.Context, raw RawMessage) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	stored := NewEnvelope(UndecodableMessage{
-		Payload: slices.Clone(payload),
-		Err:     &MessageDecodingFailedError{Err: errors.New(reason)},
+		Payload: slices.Clone(raw.Payload),
+		Err:     &MessageDecodingFailedError{Err: errors.New(raw.Reason)},
 	})
 	if t.serializer != nil {
-		if decoded, err := t.serializer.Decode(payload); err == nil && decoded.Message() != nil {
+		if decoded, err := t.serializer.Decode(raw.Payload); err == nil && decoded.Message() != nil {
 			stored = stripTransportStamps(decoded)
 		}
 	}
+	stored = withOrigin(stored, raw.OriginalReceiverName)
 	availableAt := t.clock.Now()
 
 	t.mu.Lock()
@@ -282,6 +291,16 @@ func stripTransportStamps(env Envelope) Envelope {
 		}
 	}
 	return Envelope{message: env.message, stamps: out}
+}
+
+// withOrigin adds a SentToFailureTransportStamp naming origin to an envelope
+// that has none, so that a message parked raw is replayed as received from
+// the transport it failed on.
+func withOrigin(env Envelope, origin string) Envelope {
+	if origin == "" || Has[SentToFailureTransportStamp](env) {
+		return env
+	}
+	return env.With(SentToFailureTransportStamp{OriginalReceiverName: origin})
 }
 
 func isTransportStamp(stamp Stamp) bool {

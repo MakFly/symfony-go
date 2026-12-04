@@ -46,8 +46,8 @@ func TestErrorMessages(t *testing.T) {
 	}{
 		{
 			"unexpected type",
-			validateError(t, []any{"a", 5}, validator.All{Constraints: []validator.Constraint{validator.Length{Min: 1}}}),
-			`validator: at "[1]": Length: expected a string, a []byte or a fmt.Stringer, got int`,
+			validateError(t, []int{5}, validator.All{Constraints: []validator.Constraint{validator.Length{Min: 1}}}),
+			`validator: at "[0]": Length: expected a string, a []byte or a fmt.Stringer, got int`,
 		},
 		{
 			"constraint definition",

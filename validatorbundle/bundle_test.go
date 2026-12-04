@@ -3,6 +3,7 @@ package validatorbundle_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -43,6 +44,45 @@ func (c *pages) Routes(r *framework.Routes) {
 	r.Post("signup", "/signup", c.signUp)
 	r.Post("free", "/free", c.free)
 	r.Get("check", "/check", c.check)
+	r.Post("password", "/password", c.password)
+	r.Post("loose", "/loose", c.loose)
+}
+
+// changePassword compares two fields of the request.
+type changePassword struct {
+	Password     string `json:"password"`
+	Confirmation string `json:"confirmation"`
+}
+
+func (s *changePassword) Constraints(m *validator.Metadata) {
+	m.Property(&s.Confirmation, validator.EqualTo{Value: s.Password})
+}
+
+// loose holds values whose type the client chooses.
+type loose struct {
+	Name any `json:"name"`
+	Data any `json:"data"`
+}
+
+func (s *loose) Constraints(m *validator.Metadata) {
+	m.Property(&s.Name, validator.Length{Min: 2})
+	m.Property(&s.Data, validator.Valid{})
+}
+
+func (c *pages) password(r *httpfoundation.Request) (*httpfoundation.Response, error) {
+	var input changePassword
+	if err := c.MapRequestPayload(r, &input); err != nil {
+		return nil, err
+	}
+	return c.JSON(map[string]string{"status": "changed"})
+}
+
+func (c *pages) loose(r *httpfoundation.Request) (*httpfoundation.Response, error) {
+	var input loose
+	if err := c.MapRequestPayload(r, &input); err != nil {
+		return nil, err
+	}
+	return c.JSON(map[string]string{"status": "ok"})
 }
 
 func (c *pages) signUp(r *httpfoundation.Request) (*httpfoundation.Response, error) {
@@ -169,4 +209,79 @@ func TestViolationsError(t *testing.T) {
 	if err := kernel.Boot(); err == nil || !strings.Contains(err.Error(), "ValidatorBundle needs FrameworkBundle") {
 		t.Fatalf("err = %v", err)
 	}
+}
+
+// The other field compared with, here the password, must not be echoed by
+// the 422 response, while the server keeps the full message.
+func TestComparedValueIsNotEchoed(t *testing.T) {
+	for _, env := range []string{"test", "prod"} {
+		c := client(t, env)
+		c.JSON("POST", "/password", map[string]any{"password": "hunter2", "confirmation": "hunter2"}).AssertSuccessful()
+
+		var problem struct {
+			Detail     string `json:"detail"`
+			Violations []struct {
+				PropertyPath string            `json:"propertyPath"`
+				Title        string            `json:"title"`
+				Parameters   map[string]string `json:"parameters"`
+			} `json:"violations"`
+		}
+		resp := c.JSON("POST", "/password", map[string]any{"password": "hunter2", "confirmation": "hunter3"}).
+			AssertStatus(http.StatusUnprocessableEntity).DecodeJSON(&problem)
+		if strings.Contains(resp.Body, "hunter") {
+			t.Fatalf("%s: the response echoes a submitted value: %s", env, resp.Body)
+		}
+		if len(problem.Violations) != 1 || problem.Violations[0].PropertyPath != "confirmation" ||
+			problem.Violations[0].Title != "This value should be equal to ***." ||
+			problem.Detail != "confirmation: This value should be equal to ***." {
+			t.Fatalf("%s: problem = %+v", env, problem)
+		}
+		if _, ok := problem.Violations[0].Parameters["{{ compared_value }}"]; ok {
+			t.Fatalf("%s: parameters = %v", env, problem.Violations[0].Parameters)
+		}
+		if problem.Violations[0].Parameters["{{ compared_value_type }}"] != "string" {
+			t.Fatalf("%s: parameters = %v", env, problem.Violations[0].Parameters)
+		}
+	}
+
+	// Server side, the error and the violations keep everything.
+	violations, err := validator.New().Validate(context.Background(), &changePassword{Password: "hunter2", Confirmation: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verr := &validatorbundle.ViolationsError{Violations: violations}
+	if want := `This value should be equal to "hunter2".`; violations[0].Message != want || !strings.Contains(verr.Error(), want) {
+		t.Fatalf("Message = %q, Error = %q", violations[0].Message, verr.Error())
+	}
+	problem := verr.ProblemDetails()
+	if encoded := fmt.Sprint(problem); strings.Contains(encoded, "hunter2") {
+		t.Fatalf("ProblemDetails echoes the compared value: %s", encoded)
+	}
+}
+
+// A value of the wrong type sent for a field of type any is the client's
+// mistake: a 422 listing it, not a 500. So is a payload nested deeper than
+// the validator follows.
+func TestLooselyTypedPayloads(t *testing.T) {
+	c := client(t, "prod")
+	c.JSON("POST", "/loose", map[string]any{"name": "ada", "data": map[string]any{"k": []any{1}}}).AssertSuccessful()
+
+	var problem struct {
+		Violations []struct {
+			PropertyPath string `json:"propertyPath"`
+			Title        string `json:"title"`
+		} `json:"violations"`
+	}
+	c.JSON("POST", "/loose", map[string]any{"name": 42, "data": "text"}).
+		AssertStatus(http.StatusUnprocessableEntity).DecodeJSON(&problem)
+	got := fmt.Sprint(problem.Violations)
+	if want := "[{name This value should be of type string.} {data This value should be of type array.}]"; got != want {
+		t.Fatalf("violations = %s, want %s", got, want)
+	}
+
+	var deep any = []any{}
+	for range 300 {
+		deep = []any{deep}
+	}
+	c.JSON("POST", "/loose", map[string]any{"name": "ada", "data": deep}).AssertStatus(http.StatusBadRequest)
 }

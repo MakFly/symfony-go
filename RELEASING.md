@@ -42,6 +42,15 @@ goreleaser check
 goreleaser release --snapshot --clean --skip=publish
 ```
 
+## Le module `messenger/amqptransport`
+
+Ce transport est un module Go à part (il dépend d'une bibliothèque cliente), publié depuis le même dépôt. Deux conséquences :
+
+- **Son tag porte son chemin** : `messenger/amqptransport/vX.Y.Z`, en plus du tag `vX.Y.Z` du framework.
+- **Sa ligne `require` compte, pas son `replace`** : les utilisateurs obtiennent la version du framework écrite dans `messenger/amqptransport/go.mod` ; le `replace => ../..` ne sert qu'au travail local. Avant de taguer, y mettre la version du framework qu'on publie, puis `go mod tidy`.
+
+Ordre : pousser `main` avec le `require` à jour, taguer `vX.Y.Z`, puis `messenger/amqptransport/vX.Y.Z` sur le même commit. `go test ./...` à la racine ne couvre pas ce module : la CI le teste dans son propre job.
+
 ## Tenir le README à jour
 
 Le README suit les releases. Avant de taguer :

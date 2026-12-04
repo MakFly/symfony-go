@@ -181,7 +181,20 @@ func isBoolean(rv reflect.Value, want bool) bool {
 }
 
 // Type requires a value of one of the given types. It is mostly useful on
-// values of type any, such as decoded JSON. Null is ignored.
+// values of type any, such as decoded JSON, to tell strings, booleans,
+// numbers, arrays and objects apart. Null is ignored.
+//
+// The check is on the Go type, as PHP's is_int() is on the PHP type. A JSON
+// number decoded into any is a float64, also when it is written 3, so
+// Type{Type: "int"} rejects every number of decoded JSON (PHP's json_decode
+// gives an int for 3). To require an integer there, use
+//
+//	validator.Sequentially{Constraints: []validator.Constraint{
+//		validator.Type{Type: "number"}, validator.DivisibleBy{Value: 1},
+//	}}
+//
+// or declare the field with an integer type, which encoding/json refuses to
+// fill with 3.5.
 //
 // The type names are the ones of Symfony, mapped to Go kinds:
 //

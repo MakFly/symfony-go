@@ -1,6 +1,7 @@
 // Package transporttest is the test suite of doctrinetransport, run against
 // a real database by the modules that have a driver: database/pgtest
-// (PostgreSQL) and database/sqlitetest (SQLite).
+// (PostgreSQL), database/mysqltest (MySQL and MariaDB) and
+// database/sqlitetest (SQLite).
 package transporttest
 
 import (
@@ -127,6 +128,51 @@ func (f *fixture) insertAsSymfony(queue, body, headers string) {
 	if _, err := f.db.Exec(context.Background(), "INSERT INTO messenger_messages (body, headers, queue_name, created_at, available_at) VALUES (?, ?, ?, ?, ?)", body, headers, queue, now, now); err != nil {
 		f.t.Fatal(err)
 	}
+}
+
+// keptAlive records the keep-alives a worker sends to a transport, with the
+// time of the test clock at which each one started.
+type keptAlive struct {
+	*doctrinetransport.Transport
+	clock *clock
+
+	mu        sync.Mutex
+	succeeded []time.Time
+	failed    []error
+}
+
+func (k *keptAlive) Keepalive(ctx context.Context, env messenger.Envelope) error {
+	started := k.clock.Now()
+	err := k.Transport.Keepalive(ctx, env)
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if ctx.Err() != nil {
+		// Interrupted by the worker: the message is done.
+		return err
+	}
+	if err != nil {
+		k.failed = append(k.failed, err)
+	} else {
+		k.succeeded = append(k.succeeded, started)
+	}
+	return err
+}
+
+// waitFor waits, in real time, for a keep-alive started at or after at.
+func (k *keptAlive) waitFor(t *testing.T, at time.Time) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		k.mu.Lock()
+		n := len(k.succeeded)
+		ok := n > 0 && !k.succeeded[n-1].Before(at)
+		k.mu.Unlock()
+		if ok {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Errorf("no keep-alive was sent for %v", at)
 }
 
 // Run runs the suite. open returns a new, empty database for each test.
@@ -527,6 +573,199 @@ func Run(t *testing.T, open func(t *testing.T) *database.DB) {
 		if headers[prefix+"SentToFailureTransportStamp"] != `[{"originalReceiverName":"go"}]` ||
 			!strings.Contains(headers[prefix+"ErrorDetailsStamp"], "card declined") || headers["type"] != orderPaidClass {
 			t.Fatalf("headers = %v", headers)
+		}
+	})
+
+	t.Run("a slow handler keeps its message with keep-alive, and loses it without", func(t *testing.T) {
+		for _, keepalive := range []bool{true, false} {
+			t.Run(fmt.Sprintf("keep-alive %v", keepalive), func(t *testing.T) {
+				f := newFixture(t, open(t))
+				worker := &keptAlive{Transport: f.transport(doctrinetransport.RedeliverTimeout(time.Minute)), clock: f.clock}
+				other := f.transport(doctrinetransport.RedeliverTimeout(time.Minute)) // another worker, Go or PHP
+				if _, err := worker.Send(ctx, messenger.NewEnvelope(OrderPaid{OrderID: 1})); err != nil {
+					t.Fatal(err)
+				}
+
+				redelivered := 0
+				handlers := messenger.NewHandlerRegistry()
+				messenger.Handle(handlers, func(context.Context, OrderPaid) error {
+					// Two minutes of work against a redeliver timeout of one.
+					for range 4 {
+						f.clock.Advance(30 * time.Second)
+						if keepalive {
+							worker.waitFor(t, f.clock.Now())
+						}
+						envelopes, err := other.Get(ctx)
+						if err != nil {
+							return err
+						}
+						redelivered += len(envelopes)
+					}
+					return nil
+				})
+				interval := time.Duration(0)
+				if keepalive {
+					interval = 2 * time.Millisecond
+				}
+				var failures []error
+				w := messenger.NewWorker(map[string]messenger.Receiver{"go": worker}, messenger.NewBus(messenger.HandleMessageMiddleware(handlers)),
+					messenger.WithStopWhenEmpty(), messenger.WithClock(f.clock), messenger.WithLogger(slog.New(slog.DiscardHandler)),
+					messenger.WithKeepalive(interval),
+					messenger.OnMessageFailed(func(_ context.Context, _ messenger.Envelope, err error, _ bool) { failures = append(failures, err) }))
+				if err := w.Run(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if len(failures) != 0 {
+					t.Fatalf("failures = %v", failures)
+				}
+				if keepalive {
+					if redelivered != 0 || len(worker.failed) != 0 {
+						t.Fatalf("redelivered %d times, keep-alive errors %v; want neither", redelivered, worker.failed)
+					}
+					if rows := f.rows(); len(rows) != 0 {
+						t.Fatalf("rows = %+v, want the message acknowledged", rows)
+					}
+				} else if redelivered != 1 {
+					t.Fatalf("redelivered %d times, want once: without keep-alive the claim expires", redelivered)
+				}
+			})
+		}
+	})
+
+	t.Run("keep-alive refreshes a claim, and reports one that was lost", func(t *testing.T) {
+		f := newFixture(t, open(t))
+		first, second := f.transport(doctrinetransport.RedeliverTimeout(time.Minute)), f.transport(doctrinetransport.RedeliverTimeout(time.Minute))
+		for i := 1; i <= 2; i++ {
+			if _, err := first.Send(ctx, messenger.NewEnvelope(OrderPaid{OrderID: i})); err != nil {
+				t.Fatal(err)
+			}
+		}
+		kept, lost := f.get(first), f.get(first)
+		// Twice within the same second, then every 50 s.
+		for _, step := range []time.Duration{0, 0, 50 * time.Second, 50 * time.Second} {
+			f.clock.Advance(step)
+			if err := first.Keepalive(ctx, kept); err != nil {
+				t.Fatalf("Keepalive: %v", err)
+			}
+		}
+		// 100 s later the claim of the second message expired: another
+		// worker takes it over, and its first holder is told.
+		if again := f.get(second); again.Message() != (OrderPaid{OrderID: 2}) {
+			t.Fatalf("redelivered = %v", again.Message())
+		}
+		if err := first.Keepalive(ctx, lost); !errors.Is(err, messenger.ErrMessageNotFound) {
+			t.Fatalf("Keepalive on a lost claim = %v, want ErrMessageNotFound", err)
+		}
+		f.empty(second)
+		if err := first.Ack(ctx, kept); err != nil {
+			t.Fatal(err)
+		}
+		if err := first.Keepalive(ctx, kept); !errors.Is(err, messenger.ErrMessageNotFound) {
+			t.Fatalf("Keepalive after Ack = %v, want ErrMessageNotFound", err)
+		}
+		if err := first.Keepalive(ctx, messenger.NewEnvelope(OrderPaid{})); !errors.Is(err, messenger.ErrMessageNotFound) {
+			t.Fatalf("Keepalive on a foreign envelope = %v, want ErrMessageNotFound", err)
+		}
+	})
+
+	t.Run("a message parked undecoded keeps its origin, in a header Symfony reads", func(t *testing.T) {
+		f := newFixture(t, open(t))
+		transport, failed := f.transport(doctrinetransport.Queue("go")), f.transport(doctrinetransport.Queue("failed"))
+		if err := transport.Setup(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.insertAsSymfony("go", `{"ref":"r-1"}`, `{"type":"App\\Message\\Refund","Content-Type":"application/json"}`)
+		discard := slog.New(slog.DiscardHandler)
+		parking := messenger.NewWorker(map[string]messenger.Receiver{"go": transport}, messenger.NewBus(messenger.HandleMessageMiddleware(messenger.NewHandlerRegistry())),
+			messenger.WithStopWhenEmpty(), messenger.WithClock(f.clock), messenger.WithLogger(discard), messenger.WithFailureTransport(failed))
+		if err := parking.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		rows := f.rows()
+		if len(rows) != 1 || rows[0].QueueName != "failed" || rows[0].Body != `{"ref":"r-1"}` {
+			t.Fatalf("rows = %+v", rows)
+		}
+		var headers map[string]string
+		_ = json.Unmarshal([]byte(rows[0].Headers), &headers)
+		// The stamp class and shape are Symfony's own: a PHP worker loads it.
+		if headers[`X-Message-Stamp-Symfony\Component\Messenger\Stamp\SentToFailureTransportStamp`] != `[{"originalReceiverName":"go"}]` || headers["type"] != `App\Message\Refund` {
+			t.Fatalf("headers = %v", headers)
+		}
+
+		// A build that knows the class replays it as received from "go".
+		type Refund struct {
+			Ref string `json:"ref"`
+		}
+		newer := doctrinetransport.NewSerializer()
+		if err := doctrinetransport.Map[Refund](newer, `App\Message\Refund`); err != nil {
+			t.Fatal(err)
+		}
+		replayed, err := doctrinetransport.New(f.db, newer, doctrinetransport.WithClock(f.clock.Now), doctrinetransport.Queue("failed"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ran []string
+		handlers := messenger.NewHandlerRegistry()
+		messenger.Handle(handlers, func(context.Context, Refund) error { ran = append(ran, "audit"); return nil }, messenger.HandlerName("audit"))
+		messenger.Handle(handlers, func(context.Context, Refund) error { ran = append(ran, "refund"); return nil },
+			messenger.HandlerName("refund"), messenger.FromTransport("go"))
+		retry := messenger.NewWorker(map[string]messenger.Receiver{"failed": replayed}, messenger.NewBus(messenger.HandleMessageMiddleware(handlers)),
+			messenger.WithLimit(1), messenger.WithClock(f.clock), messenger.WithLogger(discard), messenger.WithFailureTransport(replayed))
+		if err := retry.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(ran, ",") != "audit,refund" {
+			t.Fatalf("handlers run = %v, want audit and refund", ran)
+		}
+		if rows := f.rows(); len(rows) != 0 {
+			t.Fatalf("rows = %+v", rows)
+		}
+	})
+
+	t.Run("an undecodable message of a failure queue consumed with itself does not spin", func(t *testing.T) {
+		f := newFixture(t, open(t))
+		failed, transport := f.transport(doctrinetransport.Queue("failed")), f.transport(doctrinetransport.Queue("go"))
+		if err := failed.Setup(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.insertAsSymfony("failed", `{"ref":"r-1"}`, `{"type":"App\\Message\\Refund","X-Message-Stamp-Symfony\\Component\\Messenger\\Stamp\\SentToFailureTransportStamp":"[{\"originalReceiverName\":\"go\"}]"}`)
+		for i := 1; i <= 3; i++ {
+			if _, err := transport.Send(ctx, messenger.NewEnvelope(OrderPaid{OrderID: i})); err != nil {
+				t.Fatal(err)
+			}
+		}
+		handled := 0
+		handlers := messenger.NewHandlerRegistry()
+		messenger.Handle(handlers, func(context.Context, OrderPaid) error { handled++; return nil })
+		cycles := 0
+		var w *messenger.Worker
+		w = messenger.NewWorker(map[string]messenger.Receiver{"failed": failed, "go": transport}, messenger.NewBus(messenger.HandleMessageMiddleware(handlers)),
+			messenger.WithReceiverOrder("failed", "go"), messenger.WithFailureTransport(failed),
+			messenger.WithStopWhenEmpty(), messenger.WithClock(f.clock), messenger.WithLogger(slog.New(slog.DiscardHandler)),
+			messenger.OnMessageReceived(func(_ context.Context, env messenger.Envelope) {
+				if _, ok := env.Message().(messenger.UndecodableMessage); ok {
+					if cycles++; cycles >= 50 {
+						w.Stop()
+					}
+				}
+			}))
+		if err := w.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// Three: parking it the first time adds the decoding error to the
+		// headers of the row Symfony wrote, so the second one is the first
+		// to come back identical.
+		if cycles > 3 || handled != 3 {
+			t.Fatalf("the undecodable message was received %d times (want at most 3), %d messages handled (want 3)", cycles, handled)
+		}
+		rows := f.rows()
+		if len(rows) != 1 || rows[0].QueueName != "failed" || rows[0].Body != `{"ref":"r-1"}` || rows[0].Delivered {
+			t.Fatalf("rows = %+v, want the message waiting in the failure queue", rows)
+		}
+		var headers map[string]string
+		_ = json.Unmarshal([]byte(rows[0].Headers), &headers)
+		if headers[`X-Message-Stamp-Symfony\Component\Messenger\Stamp\SentToFailureTransportStamp`] != `[{"originalReceiverName":"go"}]` {
+			t.Fatalf("headers = %v, want the first origin kept", headers)
 		}
 	})
 

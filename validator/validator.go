@@ -103,7 +103,10 @@ func New(opts ...Option) *Validator {
 // The returned error reports programmer and usage errors only: an invalid
 // [Metadata.Property] pointer, a constraint applied to an unsupported type or
 // configured incorrectly, a nil value without constraints, or a cancelled
-// ctx. Violations are not an error; turn them into one with
+// ctx. Two of them may come from the input: a value nested deeper than
+// [ErrMaxDepth] allows, and a String method of the value that panics. A wrong
+// type read through an interface (any) is a violation, see
+// [UnexpectedTypeError]. Violations are not an error; turn them into one with
 // [ViolationList.AsError]. The list is nil whenever the error is not.
 func (v *Validator) Validate(ctx context.Context, value any, constraints ...Constraint) (ViolationList, error) {
 	if v == nil {
@@ -168,7 +171,12 @@ func defaultPropertyName(f reflect.StructField) string {
 // copied values, such as a map that contains itself.
 const maxCascadeDepth = 256
 
-var errMaxDepth = errors.New("maximum nesting depth exceeded while cascading, the value probably contains itself")
+// ErrMaxDepth is the error, wrapped by the one [Validator.Validate] returns,
+// when cascading goes deeper than 256 levels of nesting. Either the value
+// contains itself through copied values, a programming error, or the input
+// is nested that deep: a caller validating decoded input, such as a request
+// body, should answer it as a client error.
+var ErrMaxDepth = errors.New("maximum nesting depth exceeded while cascading, the value probably contains itself")
 
 // execution is the state shared by all the contexts of one Validate call.
 type execution struct {

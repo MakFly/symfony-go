@@ -32,7 +32,7 @@ func (c All) Validate(value any, ctx *Context) {
 			ctx.element(entry.value, "["+fmt.Sprint(entry.key.Interface())+"]", c.Constraints)
 		}
 	default:
-		ctx.unexpected("All", "a slice, an array or a map", value)
+		ctx.unexpected("All", "a slice, an array or a map", "array", value)
 	}
 }
 

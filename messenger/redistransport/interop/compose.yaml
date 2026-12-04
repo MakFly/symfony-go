@@ -1,0 +1,41 @@
+# A Symfony PHP application and a Symfony Go application exchanging
+# messages through Redis streams, with Symfony's Redis transport on one side
+# and redistransport on the other. Run it with ./run.sh. No port is
+# published: everything talks on the project's network.
+name: sfgo-redis-interop
+
+x-redis-dsn: &redis-dsn redis://redis:6379
+
+services:
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  # bin/console of the Symfony PHP application.
+  php:
+    build: ./php
+    profiles: [tools]
+    environment:
+      REDIS_DSN: *redis-dsn
+      CONSUMER: php-1
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # bin/console of the Symfony Go application.
+  go:
+    build:
+      context: ../../..
+      dockerfile: messenger/redistransport/interop/go/Dockerfile
+    profiles: [tools]
+    environment:
+      REDIS_DSN: *redis-dsn
+      CONSUMER: go-1
+      APP_SECRET: interop-only-0123456789abcdef0123
+    depends_on:
+      redis:
+        condition: service_healthy

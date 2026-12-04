@@ -16,18 +16,30 @@ import (
 // ok is false when there is nothing to validate: the value is null or empty,
 // or it is not a string and the failure was reported on ctx.
 func text(ctx *Context, constraint string, value any, normalizer func(string) string) (s string, ok bool) {
-	s, null, isString := stringValue(value)
-	switch {
-	case null:
-		return "", false
-	case !isString:
-		ctx.unexpected(constraint, "a string, a []byte or a fmt.Stringer", value)
-		return "", false
-	case s == "":
+	s, ok = stringOf(ctx, constraint, value)
+	if !ok || s == "" {
 		return "", false
 	}
 	if normalizer != nil {
 		s = normalizer(s)
+	}
+	return s, true
+}
+
+// stringOf extracts the string validated by a string constraint, the empty
+// string included. ok is false when the value is null, or when it is not a
+// string and the failure was reported on ctx.
+func stringOf(ctx *Context, constraint string, value any) (s string, ok bool) {
+	s, null, isString, err := stringValue(value)
+	switch {
+	case err != nil:
+		ctx.Fail(fmt.Errorf("%s: %w", constraint, err))
+		return "", false
+	case null:
+		return "", false
+	case !isString:
+		ctx.unexpected(constraint, "a string, a []byte or a fmt.Stringer", "string", value)
+		return "", false
 	}
 	return s, true
 }
@@ -43,10 +55,12 @@ const (
 	CountBytes
 )
 
-// Length requires a string whose length is between Min and Max. Null and
-// empty strings are ignored; use [NotBlank] to forbid them. Symfony itself
-// stopped ignoring empty strings in 6.0, because PHP has null for an absent
-// value; in Go the empty string is the zero value of an absent field.
+// Length requires a string whose length is between Min and Max. Null is
+// ignored, but, as in Symfony since 6.0, the empty string is measured like
+// any other: Length{Min: 3} rejects it. In Go the empty string is also the
+// zero value of a field absent from the input, so a field that is optional
+// but must have a minimum length when given is declared as a *string, which
+// stays nil when it is absent.
 //
 // A bound left at zero is not checked, and at least one of Min, Max and
 // Exactly must be set.
@@ -109,9 +123,12 @@ func (c Length) Validate(value any, ctx *Context) {
 		ctx.invalidDefinition("Length", fmt.Sprintf("unknown CountUnit %d", c.CountUnit))
 		return
 	}
-	s, ok := text(ctx, "Length", value, c.Normalizer)
+	s, ok := stringOf(ctx, "Length", value)
 	if !ok {
 		return
+	}
+	if c.Normalizer != nil {
+		s = c.Normalizer(s)
 	}
 	if c.CountUnit == CountBytes {
 		length = len(s)

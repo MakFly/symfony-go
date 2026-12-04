@@ -30,6 +30,13 @@ const (
 	timeLayout = "2006-01-02 15:04:05"
 
 	decodeErrorHeader = "X-Symfony-Go-Decode-Error"
+	// sentToFailureHeader carries Symfony's own SentToFailureTransportStamp,
+	// which a PHP worker can load: the origin of a message parked raw.
+	sentToFailureHeader = `X-Message-Stamp-Symfony\Component\Messenger\Stamp\SentToFailureTransportStamp`
+
+	// claimAttempts bounds the attempts of a MySQL claim that lost a lock
+	// race before the poll gives up as empty.
+	claimAttempts = 3
 )
 
 var identifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
@@ -77,9 +84,11 @@ func Queue(name string) Option {
 
 // RedeliverTimeout sets how long a message claimed by a worker that never
 // acknowledged it stays reserved. It must be longer than the slowest
-// handler, or the message is handled twice at the same time; and it must be
-// the value the PHP workers of the same queue use. Default
-// [DefaultRedeliverTimeout]. Symfony: redeliver_timeout.
+// handler, or the message is handled twice at the same time — unless the
+// worker refreshes the claim with [Transport.Keepalive], in which case it
+// must be longer than the keep-alive interval (messenger.WithKeepalive),
+// twice as long at least. It must be the value the PHP workers of the same
+// queue use. Default [DefaultRedeliverTimeout]. Symfony: redeliver_timeout.
 func RedeliverTimeout(d time.Duration) Option {
 	return func(t *Transport) error {
 		if d < time.Second {
@@ -137,9 +146,19 @@ func New(db *database.DB, serializer *Serializer, opts ...Option) (*Transport, e
 // QueueName returns the queue this transport sends to and receives from.
 func (t *Transport) QueueName() string { return t.queue }
 
-// claim is the private stamp by which Ack and Reject find the row of an
-// envelope returned by Get.
-type claim struct{ id int64 }
+// claim is the private stamp by which Ack, Reject and Keepalive find the row
+// of an envelope returned by Get. Every copy of the envelope shares state.
+type claim struct {
+	id    int64
+	state *claimState
+}
+
+// claimState is the delivered_at this worker last wrote to its row: when the
+// row holds another one, the claim was lost to another worker.
+type claimState struct {
+	mu          sync.Mutex
+	deliveredAt string
+}
 
 func (t *Transport) quoted() string {
 	if t.db.Dialect() == database.MySQL {
@@ -330,18 +349,38 @@ func (t *Transport) insert(ctx context.Context, body string, headers map[string]
 // that an application knowing its class — the PHP one — can still read and
 // retry it.
 func (t *Transport) SendRaw(ctx context.Context, payload []byte, reason string) error {
-	raw := rawMessage{Body: string(payload), Headers: map[string]string{}}
+	return t.SendRawMessage(ctx, messenger.RawMessage{Payload: payload, Reason: reason})
+}
+
+// SendRawMessage implements messenger.RawMessageSender: SendRaw, keeping the
+// transport the message came from in Symfony's own SentToFailureTransportStamp
+// header (unless the headers already have one), which a PHP worker reads and
+// which comes back as a messenger.SentToFailureTransportStamp.
+func (t *Transport) SendRawMessage(ctx context.Context, raw messenger.RawMessage) error {
+	message := rawMessage{Body: string(raw.Payload), Headers: map[string]string{}}
 	var parsed rawMessage
-	if err := json.Unmarshal(payload, &parsed); err == nil && parsed.Headers != nil {
-		raw = parsed
+	if err := json.Unmarshal(raw.Payload, &parsed); err == nil && parsed.Headers != nil {
+		message = parsed
 	}
-	headers := make(map[string]string, len(raw.Headers)+1)
-	for name, value := range raw.Headers {
+	headers := make(map[string]string, len(message.Headers)+2)
+	for name, value := range message.Headers {
 		headers[name] = value
 	}
-	headers[decodeErrorHeader] = reason
-	_, err := t.insert(ctx, raw.Body, headers, 0)
+	headers[decodeErrorHeader] = raw.Reason
+	if raw.OriginalReceiverName != "" && headers[sentToFailureHeader] == "" {
+		origin, err := json.Marshal([]sentToFailure{{OriginalReceiverName: raw.OriginalReceiverName}})
+		if err != nil {
+			return fmt.Errorf("doctrinetransport: cannot encode the origin of the message: %w", err)
+		}
+		headers[sentToFailureHeader] = string(origin)
+	}
+	_, err := t.insert(ctx, message.Body, headers, 0)
 	return err
+}
+
+// sentToFailure is the JSON shape of Symfony's SentToFailureTransportStamp.
+type sentToFailure struct {
+	OriginalReceiverName string `json:"originalReceiverName"`
 }
 
 // rawMessage is the payload of an UndecodableMessage of this transport.
@@ -367,7 +406,7 @@ func (t *Transport) Get(ctx context.Context) ([]messenger.Envelope, error) {
 	if err := t.ensure(ctx); err != nil {
 		return nil, err
 	}
-	id, body, headers, found, err := t.claimNext(ctx)
+	id, body, headers, claimedAt, found, err := t.claimNext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("doctrinetransport: cannot receive from %s: %w", t.table, err)
 	}
@@ -375,22 +414,38 @@ func (t *Transport) Get(ctx context.Context) ([]messenger.Envelope, error) {
 		return nil, nil
 	}
 
-	stamps := []messenger.Stamp{messenger.TransportMessageIDStamp{ID: strconv.FormatInt(id, 10)}, claim{id: id}}
+	stamps := []messenger.Stamp{messenger.TransportMessageIDStamp{ID: strconv.FormatInt(id, 10)}, claim{id: id, state: &claimState{deliveredAt: claimedAt}}}
 	env, err := t.decode(body, headers)
 	if err != nil {
-		payload, _ := json.Marshal(rawMessage{Body: body, Headers: lenientHeaders(headers)})
-		return []messenger.Envelope{messenger.NewEnvelope(messenger.UndecodableMessage{Payload: payload, Err: err}, stamps...)}, nil
+		lenient := lenientHeaders(headers)
+		payload, _ := json.Marshal(rawMessage{Body: body, Headers: lenient})
+		undecodable := messenger.NewEnvelope(messenger.UndecodableMessage{Payload: payload, Err: err}, stamps...)
+		// Even undecodable, the message keeps its origin, so that the
+		// worker parks it again under the same one.
+		if origin := originOf(lenient); origin != "" {
+			undecodable = undecodable.With(messenger.SentToFailureTransportStamp{OriginalReceiverName: origin})
+		}
+		return []messenger.Envelope{undecodable}, nil
 	}
 	return []messenger.Envelope{env.With(stamps...)}, nil
 }
 
+// originOf reads the last SentToFailureTransportStamp of raw headers.
+func originOf(headers map[string]string) string {
+	var stamps []sentToFailure
+	if json.Unmarshal([]byte(headers[sentToFailureHeader]), &stamps) != nil || len(stamps) == 0 {
+		return ""
+	}
+	return stamps[len(stamps)-1].OriginalReceiverName
+}
+
 // claimNext reserves the oldest message that is due. The conditions and the
 // order are those of Symfony's get(); the id breaks ties so that messages of
-// the same second keep their order.
-func (t *Transport) claimNext(ctx context.Context) (id int64, body, headers string, found bool, err error) {
+// the same second keep their order. claimedAt is the delivered_at written.
+func (t *Transport) claimNext(ctx context.Context) (id int64, body, headers, claimedAt string, found bool, err error) {
 	now := t.now()
 	redeliverLimit, at := t.due(now)
-	claimedAt := now.UTC().Format(timeLayout)
+	claimedAt = now.UTC().Format(timeLayout)
 	candidate := "SELECT m.id FROM " + t.quoted() + " m WHERE m.queue_name = ? AND (m.delivered_at IS NULL OR m.delivered_at < ?) AND m.available_at <= ? " +
 		"ORDER BY m.available_at ASC, m.id ASC LIMIT 1"
 
@@ -399,8 +454,8 @@ func (t *Transport) claimNext(ctx context.Context) (id int64, body, headers stri
 		// one transaction — what Symfony itself does. InnoDB may answer a
 		// lock conflict with a deadlock error instead of waiting: that is
 		// a lost race, not a failure, and the next poll will do.
-		for attempt := 1; ; attempt++ {
-			err = t.db.Transaction(ctx, func(ctx context.Context) error {
+		gaveUp, err := retryLockConflicts(func() error {
+			return t.db.Transaction(ctx, func(ctx context.Context) error {
 				found = false
 				rows, err := t.db.Query(ctx, strings.Replace(candidate, "SELECT m.id", "SELECT m.id, m.body, m.headers", 1)+" FOR UPDATE SKIP LOCKED", t.queue, redeliverLimit, at)
 				if err != nil {
@@ -422,13 +477,11 @@ func (t *Transport) claimNext(ctx context.Context) (id int64, body, headers stri
 				found = true
 				return nil
 			})
-			if err == nil || !lockConflict(err) {
-				return id, body, headers, found && err == nil, err
-			}
-			if attempt == 3 {
-				return 0, "", "", false, nil
-			}
+		})
+		if err != nil || gaveUp || !found {
+			return 0, "", "", "", false, err
 		}
+		return id, body, headers, claimedAt, true, nil
 	}
 
 	lock := ""
@@ -439,24 +492,45 @@ func (t *Transport) claimNext(ctx context.Context) (id int64, body, headers stri
 	rows, err := t.db.Query(ctx, "UPDATE "+t.quoted()+" SET delivered_at = ? WHERE id = ("+candidate+lock+") RETURNING id, body, headers",
 		claimedAt, t.queue, redeliverLimit, at)
 	if err != nil {
-		return 0, "", "", false, err
+		return 0, "", "", "", false, err
 	}
 	defer rows.Close()
 	if rows.Next() {
 		if err := rows.Scan(&id, &body, &headers); err != nil {
-			return 0, "", "", false, err
+			return 0, "", "", "", false, err
 		}
 		found = true
 	}
-	return id, body, headers, found, rows.Err()
+	return id, body, headers, claimedAt, found, rows.Err()
 }
+
+// retryLockConflicts runs attempt again while it fails with a lock conflict,
+// claimAttempts times at most; gaveUp tells that every attempt lost its race,
+// which the caller treats as an empty poll. Any other error is returned at
+// once.
+func retryLockConflicts(attempt func() error) (gaveUp bool, err error) {
+	for n := 1; ; n++ {
+		err := attempt()
+		if err == nil || !lockConflict(err) {
+			return false, err
+		}
+		if n >= claimAttempts {
+			return true, nil
+		}
+	}
+}
+
+// mysqlLockError matches the text of go-sql-driver/mysql's MySQLError for
+// 1213 (ER_LOCK_DEADLOCK) and 1205 (ER_LOCK_WAIT_TIMEOUT): "Error 1213
+// (40001): Deadlock found…", or "Error 1213: …" without SQL state. The
+// boundary keeps it from matching longer error numbers such as 12130.
+var mysqlLockError = regexp.MustCompile(`\bError (1205|1213)\b`)
 
 // lockConflict reports whether err is MySQL telling that the transaction
 // lost a lock race (1213, deadlock) or waited too long for one (1205). The
 // driver is not imported here: the error is recognized by its text.
 func lockConflict(err error) bool {
-	text := err.Error()
-	return strings.Contains(text, "Error 1213") || strings.Contains(text, "Error 1205")
+	return mysqlLockError.MatchString(err.Error())
 }
 
 func (t *Transport) decode(body, headers string) (messenger.Envelope, error) {
@@ -511,6 +585,64 @@ func (t *Transport) delete(ctx context.Context, env messenger.Envelope) error {
 		return fmt.Errorf("%w: the message %d is gone, another worker handled it after the redeliver timeout", messenger.ErrMessageNotFound, claimed.id)
 	}
 	return nil
+}
+
+// Keepalive implements messenger.Keepaliver, which the worker calls while a
+// message is being handled: the row's delivered_at is set to now, so that the
+// message is not delivered again before another redeliver timeout. Symfony:
+// Connection::keepalive.
+//
+// Unlike Symfony, the row is only refreshed while it still holds the
+// delivered_at this worker wrote: when the claim expired and another worker,
+// Go or PHP, claimed the row since, or when the row is gone, Keepalive
+// returns an error wrapping messenger.ErrMessageNotFound. An expired claim
+// that no one took over yet is refreshed.
+func (t *Transport) Keepalive(ctx context.Context, env messenger.Envelope) error {
+	claimed, ok := messenger.Last[claim](env)
+	if !ok || claimed.state == nil {
+		return fmt.Errorf("%w: the envelope was not received from this transport", messenger.ErrMessageNotFound)
+	}
+	state := claimed.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	now := t.now().UTC().Format(timeLayout)
+	result, err := t.db.Exec(ctx, "UPDATE "+t.quoted()+" SET delivered_at = ? WHERE id = ? AND delivered_at = ?", now, claimed.id, state.deliveredAt)
+	if err != nil {
+		return fmt.Errorf("doctrinetransport: cannot keep the message %d of %s alive: %w", claimed.id, t.table, err)
+	}
+	if n, err := result.RowsAffected(); err == nil && n == 0 {
+		lost := now != state.deliveredAt
+		if !lost {
+			// A server reporting the rows changed rather than matched says
+			// 0 for a refresh within the same second: look.
+			held, err := t.holds(ctx, claimed.id, now)
+			if err != nil {
+				return err
+			}
+			lost = !held
+		}
+		if lost {
+			return fmt.Errorf("%w: the message %d is no longer reserved for this worker: its redeliver timeout expired and another worker took it, or it is gone", messenger.ErrMessageNotFound, claimed.id)
+		}
+	}
+	state.deliveredAt = now
+	return nil
+}
+
+// holds reports whether the row id has the given delivered_at.
+func (t *Transport) holds(ctx context.Context, id int64, deliveredAt string) (bool, error) {
+	rows, err := t.db.Query(ctx, "SELECT COUNT(*) FROM "+t.quoted()+" WHERE id = ? AND delivered_at = ?", id, deliveredAt)
+	if err != nil {
+		return false, fmt.Errorf("doctrinetransport: cannot check the message %d of %s: %w", id, t.table, err)
+	}
+	defer rows.Close()
+	var count int
+	if rows.Next() {
+		if err := rows.Scan(&count); err != nil {
+			return false, err
+		}
+	}
+	return count > 0, rows.Err()
 }
 
 // MessageCount implements messenger.MessageCounter: the number of messages
@@ -600,4 +732,7 @@ var (
 	_ messenger.MessageCounter = (*Transport)(nil)
 	_ messenger.RawSender      = (*Transport)(nil)
 	_ messenger.Setupable      = (*Transport)(nil)
+
+	_ messenger.Keepaliver       = (*Transport)(nil)
+	_ messenger.RawMessageSender = (*Transport)(nil)
 )

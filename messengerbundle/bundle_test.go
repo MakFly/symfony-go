@@ -1,13 +1,18 @@
 package messengerbundle_test
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MakFly/symfony-go/console"
 	"github.com/MakFly/symfony-go/di"
@@ -208,5 +213,164 @@ func TestMisconfigurationStopsTheBoot(t *testing.T) {
 	}})
 	if err := bare.Boot(); err == nil || !strings.Contains(err.Error(), "MessengerBundle needs FrameworkBundle") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestTransportFactoryOfTheApplication(t *testing.T) {
+	handler := &mailHandler{}
+	var seen messengerbundle.FactoryContext
+	kernel, _, err := boot(t, handler, func(cfg *messengerbundle.Config) {
+		// A transport the framework does not know, brought by the application.
+		cfg.TransportFactory("memq://", func(dsn string, fc messengerbundle.FactoryContext) (messenger.Transport, error) {
+			if dsn != "memq://local?size=10" {
+				return nil, errors.New("unexpected DSN")
+			}
+			seen = fc
+			return messenger.NewInMemoryTransport(), nil
+		})
+		cfg.Transport("async", "memq://local?size=10")
+		messengerbundle.Route[sendEmail](cfg, "async")
+		messengerbundle.PHPClass[sendEmail](cfg, `App\Message\SendEmail`)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seen.Name != "async" || seen.Container == nil || seen.Serializer == nil || len(seen.Symfony.Classes()) != 1 {
+		t.Fatalf("context = %+v", seen)
+	}
+	bus, err := di.Get[messenger.Bus](kernel.Container())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bus.Dispatch(context.Background(), sendEmail{To: "a@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := run(t, kernel, "console.command.messenger_consume", "--stop-when-empty"); code != 0 || len(handler.sent) != 1 {
+		t.Fatalf("consume: %d %s, sent = %v", code, out, handler.sent)
+	}
+
+	// A factory that fails, or returns nothing, stops the boot.
+	for name, factory := range map[string]messengerbundle.TransportFactory{
+		"error": func(string, messengerbundle.FactoryContext) (messenger.Transport, error) {
+			return nil, errors.New("broker unreachable")
+		},
+		"nothing": func(string, messengerbundle.FactoryContext) (messenger.Transport, error) { return nil, nil },
+	} {
+		_, _, err := boot(t, nil, func(cfg *messengerbundle.Config) {
+			cfg.TransportFactory("memq", factory)
+			cfg.Transport("async", "memq://user:secret@host")
+		})
+		if err == nil || !strings.Contains(err.Error(), `transport "async"`) || strings.Contains(err.Error(), "secret") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+}
+
+func TestRedisTransport(t *testing.T) {
+	// Nothing listens on port 1: the application boots anyway, the
+	// connection is opened by the first command.
+	kernel, _, err := boot(t, &mailHandler{}, func(cfg *messengerbundle.Config) {
+		cfg.Transport("async", "redis://:secret@127.0.0.1:1/mails?timeout=0.2")
+		messengerbundle.Route[sendEmail](cfg, "async")
+		messengerbundle.PHPClass[sendEmail](cfg, `App\Message\SendEmail`)
+	})
+	if err != nil {
+		t.Fatalf("boot with Redis down: %v", err)
+	}
+	if code, out := run(t, kernel, "console.command.messenger_stats"); code == 0 || !strings.Contains(out, "127.0.0.1:1") || strings.Contains(out, "secret") {
+		t.Fatalf("stats with Redis down: %d %s", code, out)
+	}
+
+	// A DSN the transport does not support stops the boot, without the
+	// password.
+	_, _, err = boot(t, nil, func(cfg *messengerbundle.Config) {
+		cfg.Transport("async", "redis://:secret@127.0.0.1:1/mails?sentinel=mymaster")
+	})
+	if err == nil || !strings.Contains(err.Error(), `transport "async"`) || !strings.Contains(err.Error(), "sentinel") || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("err = %v", err)
+	}
+
+	url := os.Getenv("TEST_REDIS_URL")
+	if url == "" {
+		t.Log("TEST_REDIS_URL is not set: the round trip through Redis is skipped")
+		return
+	}
+	stream := fmt.Sprintf("sfgo-bundle-test-%d", time.Now().UnixNano())
+	handler := &mailHandler{}
+	kernel, _, err = boot(t, handler, func(cfg *messengerbundle.Config) {
+		cfg.Transport("async", strings.TrimRight(url, "/")+"/"+stream)
+		messengerbundle.Route[sendEmail](cfg, "async")
+		messengerbundle.PHPClass[sendEmail](cfg, `App\Message\SendEmail`)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { deleteRedisKey(t, url, stream) })
+	bus, err := di.Get[messenger.Bus](kernel.Container())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bus.Dispatch(context.Background(), sendEmail{To: "a@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := run(t, kernel, "console.command.messenger_consume", "--stop-when-empty"); code != 0 || len(handler.sent) != 1 || handler.sent[0] != "a@example.com" {
+		t.Fatalf("consume: %d %s, sent = %v", code, out, handler.sent)
+	}
+}
+
+// deleteRedisKey deletes a key with a bare RESP command, on a server
+// without password (the test one).
+func deleteRedisKey(t *testing.T, rawURL, key string) {
+	u, err := neturl.Parse(rawURL)
+	if err != nil || u.Scheme != "redis" || u.User != nil {
+		t.Logf("the stream %s is left on the server", key)
+		return
+	}
+	conn, err := net.DialTimeout("tcp", u.Host, time.Second)
+	if err != nil {
+		t.Errorf("cleanup: %v", err)
+		return
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	fmt.Fprintf(conn, "*2\r\n$3\r\nDEL\r\n$%d\r\n%s\r\n", len(key), key)
+	if reply, err := bufio.NewReader(conn).ReadString('\n'); err != nil || reply != ":1\r\n" {
+		t.Errorf("cleanup: DEL %s = %q, %v", key, reply, err)
+	}
+}
+
+func TestKeepaliveOption(t *testing.T) {
+	handler := &mailHandler{}
+	kernel, _, err := boot(t, handler, func(cfg *messengerbundle.Config) {
+		cfg.Transport("async", "in-memory://")
+		cfg.Transport("failed", "in-memory://")
+		cfg.FailureTransport = "failed"
+		messengerbundle.Route[sendEmail](cfg, "async")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus, _ := di.Get[messenger.Bus](kernel.Container())
+	if _, err := bus.Dispatch(context.Background(), sendEmail{To: "a@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"--keepalive=-1", "--keepalive=soon"} {
+		if code, out := run(t, kernel, "console.command.messenger_consume", bad); code == 0 || !strings.Contains(out, `"keepalive" must be a number of seconds`) {
+			t.Errorf("messenger:consume %s: %d %s", bad, code, out)
+		}
+	}
+	if len(handler.sent) != 0 {
+		t.Fatal("an invalid option must not consume anything")
+	}
+	// messenger:failed:retry knows the option too.
+	if code, out := run(t, kernel, "console.command.messenger_failed_retry", "--keepalive=10"); code != 0 {
+		t.Fatalf("failed:retry: %d %s", code, out)
+	}
+	// Accepted, 0 included (keep-alive off).
+	if code, out := run(t, kernel, "console.command.messenger_consume", "--stop-when-empty", "--keepalive=0"); code != 0 || len(handler.sent) != 1 {
+		t.Fatalf("consume: %d %s, sent = %v", code, out, handler.sent)
+	}
+	if code, out := run(t, kernel, "console.command.messenger_consume", "--stop-when-empty", "--keepalive=5"); code != 0 {
+		t.Fatalf("consume: %d %s", code, out)
 	}
 }

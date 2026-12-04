@@ -3,6 +3,7 @@ package validator
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 )
 
@@ -29,6 +30,37 @@ type Violation struct {
 	Code string
 	// Constraint is the constraint that reported the violation.
 	Constraint Constraint
+
+	// template is the text Message was rendered from: MessageTemplate after
+	// translation and the choice of the plural form, before the parameters
+	// are substituted.
+	template string
+}
+
+// MessageWith renders the message again with params overriding some of the
+// parameters of the violation, for example to leave a value out of a message
+// shown to someone else:
+//
+//	v.MessageWith(map[string]string{"{{ compared_value }}": "***"})
+//
+// It starts from the text Message was rendered from, translated and in the
+// right plural form, so that the result only differs from Message by the
+// overridden parameters. For a violation that was not reported through a
+// [Validator] it renders MessageTemplate instead, or returns Message when
+// MessageTemplate is empty. A translator hook that substitutes the
+// parameters itself leaves nothing to override.
+func (v Violation) MessageWith(params map[string]string) string {
+	template := v.template
+	if template == "" {
+		if v.MessageTemplate == "" {
+			return v.Message
+		}
+		template = v.MessageTemplate
+	}
+	merged := make(map[string]string, len(v.Parameters)+len(params))
+	maps.Copy(merged, v.Parameters)
+	maps.Copy(merged, params)
+	return replaceParameters(template, merged)
 }
 
 // String returns the violation as "path: message", or the message alone for a

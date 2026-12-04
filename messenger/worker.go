@@ -2,6 +2,7 @@ package messenger
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -25,6 +26,12 @@ const (
 	// DefaultRecoverableRetryLimit caps the retries of a message failing with
 	// a RecoverableError.
 	DefaultRecoverableRetryLimit = 100
+	// DefaultKeepaliveInterval is how often the worker tells a Keepaliver
+	// receiver that the message it is handling is still in progress. It is
+	// well below the default redelivery timeouts (one hour for the file and
+	// Doctrine transports) and costs one write per interval and per message
+	// still being handled, none for a message handled faster.
+	DefaultKeepaliveInterval = 30 * time.Second
 )
 
 // ErrWorkerRunning is returned by Worker.Run when the worker already runs.
@@ -67,6 +74,7 @@ type Worker struct {
 	stopWhenEmpty    bool
 	maxStale         int
 	recoverableLimit int
+	keepalive        time.Duration
 	logger           *slog.Logger
 	clock            Clock
 
@@ -132,13 +140,16 @@ func WithRetrySender(transport string, sender Sender) WorkerOption {
 // WithFailureTransport sets the sender that receives the messages that will
 // not be retried, with an ErrorDetailsStamp and a SentToFailureTransportStamp.
 // When it implements RawSender it also receives the raw payload of messages
-// that could not be decoded.
+// that could not be decoded; when it implements RawMessageSender, with the
+// name of the transport they came from.
 //
 // A worker consuming the failure transport itself, with that same transport
 // as its failure transport, puts a message that fails again back at the end
 // of it, so the message is never lost. Give such a worker a limit (WithLimit
 // with the transport's MessageCount): left running, it would try a poison
-// message again on every pass.
+// message again on every pass. A message that cannot be decoded is parked
+// back as well, but is not received again before the worker's next idle
+// pause: it cannot spin the worker.
 //
 // Symfony: framework.messenger.failure_transport.
 func WithFailureTransport(sender Sender) WorkerOption {
@@ -207,6 +218,31 @@ func WithMaxStaleRedeliveries(n int) WorkerOption {
 // RecoverableError obey the strategy like any other error.
 func WithRecoverableRetryLimit(n int) WorkerOption {
 	return func(w *Worker) { w.recoverableLimit = n }
+}
+
+// WithKeepalive sets how often the worker calls Keepalive on a receiver
+// implementing Keepaliver while one of its messages is being handled, from
+// the end of the first interval until the message is acknowledged or
+// rejected (retry and failure transport included). It keeps a message whose
+// handler runs longer than the transport's redelivery timeout from being
+// delivered to a second worker meanwhile. Zero or less disables it; the
+// default is DefaultKeepaliveInterval.
+//
+// The interval must be shorter than the redelivery timeout of the transport
+// (redeliver_timeout, visibility_timeout), with a margin: half of it at most.
+// When it is not, the keep-alive comes too late and changes nothing; the
+// message is redelivered after the timeout as without keep-alive. A worker
+// whose process dies stops sending keep-alives, so its messages are still
+// redelivered after the timeout. A handler that hangs, on the other hand,
+// keeps its message reserved for as long as the process lives.
+//
+// A failing keep-alive is logged and does not interrupt the handler. The
+// interval is measured with the time package, not with the clock of
+// WithClock.
+//
+// Symfony: messenger:consume --keepalive (opt-in there).
+func WithKeepalive(d time.Duration) WorkerOption {
+	return func(w *Worker) { w.keepalive = max(d, 0) }
 }
 
 // WithLogger sets the logger. The default is slog.Default().
@@ -316,6 +352,7 @@ func NewWorker(receivers map[string]Receiver, bus Bus, opts ...WorkerOption) *Wo
 		sleep:            DefaultWorkerSleep,
 		maxStale:         DefaultMaxStaleRedeliveries,
 		recoverableLimit: DefaultRecoverableRetryLimit,
+		keepalive:        DefaultKeepaliveInterval,
 		clock:            SystemClock(),
 	}
 	for name, receiver := range receivers {
@@ -375,7 +412,15 @@ func (w *Worker) Stop() {
 type runState struct {
 	received int
 	failed   int
+	// parked holds the digests of the undecodable payloads this run sent to
+	// the failure transport. One that comes back during the same run is
+	// circulating: the failure transport is also the receiver.
+	parked map[[sha256.Size]byte]struct{}
 }
+
+// maxParkedDigests bounds the memory of runState.parked: past it the set is
+// cleared, which costs at most one more cycle of each circulating message.
+const maxParkedDigests = 4096
 
 // Run consumes messages until ctx is cancelled, Stop is called or a limit is
 // reached, and then returns nil. The message being handled when the stop is
@@ -426,7 +471,12 @@ func (w *Worker) Run(ctx context.Context) error {
 	}()
 
 	start := w.clock.Now()
-	state := &runState{}
+	state := &runState{parked: make(map[[sha256.Size]byte]struct{})}
+	// resting holds the receivers that returned a circulating undecodable
+	// message: they are not polled again before the next idle pause, so that
+	// such a message neither spins the worker nor starves the other
+	// receivers.
+	resting := make(map[string]bool)
 	for {
 		if reason := w.stopReason(ctx, state, start); reason != "" {
 			w.logger.Info("messenger: worker stopped", "reason", reason, "received", state.received, "failed", state.failed)
@@ -435,6 +485,9 @@ func (w *Worker) Run(ctx context.Context) error {
 
 		handledAny := false
 		for _, name := range w.order {
+			if resting[name] {
+				continue
+			}
 			receiver := w.receivers[name]
 			envelopes, getErr := receiver.Get(ctx)
 			if getErr != nil {
@@ -445,9 +498,14 @@ func (w *Worker) Run(ctx context.Context) error {
 				return fmt.Errorf("messenger: receiving from transport %q: %w", name, getErr)
 			}
 			for i, env := range envelopes {
-				handledAny = true
-				if handleErr := w.handleSafely(background, name, receiver, env, state); handleErr != nil {
+				progress, handleErr := w.handleSafely(background, name, receiver, env, state)
+				if handleErr != nil {
 					return handleErr
+				}
+				if progress {
+					handledAny = true
+				} else {
+					resting[name] = true
 				}
 				if w.stopReason(ctx, state, start) != "" {
 					if abandoned := len(envelopes) - i - 1; abandoned > 0 {
@@ -473,6 +531,12 @@ func (w *Worker) Run(ctx context.Context) error {
 			return nil
 		}
 		pause := w.sleep
+		if len(resting) > 0 {
+			// Each idle pause lets a circulating message through once:
+			// without a pause it would be rewritten in a loop.
+			pause = max(pause, DefaultWorkerSleep)
+			clear(resting)
+		}
 		if w.timeLimit > 0 {
 			pause = min(pause, max(w.timeLimit-w.clock.Now().Sub(start), 0))
 		}
@@ -509,15 +573,16 @@ func (w *Worker) safely(hook string, fn func()) {
 // handleSafely turns a panic of the worker's own collaborators (a sender, a
 // receiver, a retry strategy) into an error of Run. Handler panics never get
 // here: they are recovered by dispatch and treated as a message failure.
-func (w *Worker) handleSafely(ctx context.Context, name string, receiver Receiver, env Envelope, state *runState) (err error) {
+// progress is false when the message was an undecodable payload circulating
+// between a failure transport and itself (see handleUndecodable).
+func (w *Worker) handleSafely(ctx context.Context, name string, receiver Receiver, env Envelope, state *runState) (progress bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			w.logger.Error("messenger: worker stopped: panic while processing a message", "transport", name, "panic", fmt.Sprint(r))
-			err = fmt.Errorf("messenger: panic while processing a message from transport %q: %v\n%s", name, r, debug.Stack())
+			progress, err = true, fmt.Errorf("messenger: panic while processing a message from transport %q: %v\n%s", name, r, debug.Stack())
 		}
 	}()
-	w.handle(ctx, name, receiver, env, state)
-	return nil
+	return w.handle(ctx, name, receiver, env, state), nil
 }
 
 // deliveryStamp identifies one delivery of one envelope by the worker. It
@@ -526,9 +591,15 @@ func (w *Worker) handleSafely(ctx context.Context, name string, receiver Receive
 type deliveryStamp struct{ token *byte }
 
 // handle processes one received envelope. ctx is never cancelled by the stop
-// request.
-func (w *Worker) handle(ctx context.Context, name string, receiver Receiver, env Envelope, state *runState) {
+// request. It reports whether the worker made progress (see handleSafely).
+func (w *Worker) handle(ctx context.Context, name string, receiver Receiver, env Envelope, state *runState) bool {
 	state.received++
+	// The keep-alive runs until the envelope is acknowledged or rejected,
+	// and in any case stops before handle returns.
+	stopKeepalive := w.startKeepalive(ctx, name, receiver, env)
+	defer stopKeepalive()
+	d := delivery{name: name, receiver: receiver, stopKeepalive: stopKeepalive}
+
 	received := env.With(ReceivedStamp{TransportName: name}, ConsumedByWorkerStamp{}, deliveryStamp{token: new(byte)})
 	for _, hook := range w.onReceived {
 		w.safely("OnMessageReceived", func() { hook(ctx, received) })
@@ -536,22 +607,22 @@ func (w *Worker) handle(ctx context.Context, name string, receiver Receiver, env
 
 	if undecodable, ok := env.Message().(UndecodableMessage); ok {
 		state.failed++
-		w.handleUndecodable(ctx, name, receiver, env, received, undecodable)
-		return
+		return w.handleUndecodable(ctx, d, env, received, undecodable, state)
 	}
 	if stale, ok := Last[StaleRedeliveryStamp](env); ok && w.maxStale >= 0 && stale.Count > w.maxStale {
 		state.failed++
-		w.fail(ctx, name, receiver, env, received, UnrecoverableError(&TooManyRedeliveriesError{Count: stale.Count, Max: w.maxStale}))
-		return
+		w.fail(ctx, d, env, received, UnrecoverableError(&TooManyRedeliveriesError{Count: stale.Count, Max: w.maxStale}))
+		return true
 	}
 
 	w.logger.Debug("messenger: received message", w.attrs(name, received)...)
 	handled, err := w.dispatch(ctx, received)
 	if err != nil {
 		state.failed++
-		w.fail(ctx, name, receiver, env, received, err)
-		return
+		w.fail(ctx, d, env, received, err)
+		return true
 	}
+	stopKeepalive()
 	if ackErr := receiver.Ack(ctx, env); ackErr != nil {
 		w.logger.Error("messenger: message handled but not acknowledged; it may be delivered again",
 			append(w.attrs(name, received), "error", ackErr)...)
@@ -560,6 +631,67 @@ func (w *Worker) handle(ctx context.Context, name string, receiver Receiver, env
 	}
 	for _, hook := range w.onHandled {
 		w.safely("OnMessageHandled", func() { hook(ctx, handled) })
+	}
+	return true
+}
+
+// delivery is the receiver an envelope being processed came from.
+type delivery struct {
+	name     string
+	receiver Receiver
+	// stopKeepalive stops the keep-alive of the envelope, and waits for it.
+	// It must be called before the envelope is acknowledged or rejected:
+	// a keep-alive after that would report a lost claim.
+	stopKeepalive func()
+}
+
+// startKeepalive calls Keepalive on the receiver every w.keepalive until the
+// returned function is called; that function waits for the goroutine to end,
+// so that no keep-alive outlives the processing of its envelope.
+func (w *Worker) startKeepalive(ctx context.Context, name string, receiver Receiver, env Envelope) func() {
+	keeper, ok := receiver.(Keepaliver)
+	if !ok || w.keepalive <= 0 {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(w.keepalive)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				w.sendKeepalive(ctx, name, keeper, env)
+			}
+		}
+	}()
+	return sync.OnceFunc(func() {
+		cancel()
+		<-done
+	})
+}
+
+// sendKeepalive calls Keepalive once. A failure, or a panic, is only logged:
+// the handler goes on, and the worker with it.
+func (w *Worker) sendKeepalive(ctx context.Context, name string, keeper Keepaliver, env Envelope) {
+	defer func() {
+		if r := recover(); r != nil {
+			w.logger.Error("messenger: keep-alive panicked", append(w.attrs(name, env), "panic", fmt.Sprint(r))...)
+		}
+	}()
+	err := keeper.Keepalive(ctx, env)
+	switch {
+	case err == nil, ctx.Err() != nil:
+		// Done, or interrupted because the message is done.
+	case errors.Is(err, ErrMessageNotFound):
+		w.logger.Error("messenger: keep-alive failed: the transport no longer reserves the message for this worker; it may be handled by another worker as well",
+			append(w.attrs(name, env), "error", err)...)
+	default:
+		w.logger.Warn("messenger: keep-alive failed; the message may be redelivered if its handling outlasts the transport's redelivery timeout",
+			append(w.attrs(name, env), "error", err)...)
 	}
 }
 
@@ -583,7 +715,8 @@ func (w *Worker) dispatch(ctx context.Context, env Envelope) (handled Envelope, 
 // retry, failure transport, or drop. original is the envelope as received,
 // which is what the receiver must be given back; received is the dispatched
 // one.
-func (w *Worker) fail(ctx context.Context, name string, receiver Receiver, original, received Envelope, err error) {
+func (w *Worker) fail(ctx context.Context, d delivery, original, received Envelope, err error) {
+	name, receiver := d.name, d.receiver
 	// After a partial success the error carries the envelope with the
 	// HandledStamps of the handlers that must not run again. The error may
 	// also be the failure of another message, dispatched while handling this
@@ -619,7 +752,7 @@ func (w *Worker) fail(ctx context.Context, name string, receiver Receiver, origi
 					w.safely("OnMessageRetried", func() { hook(ctx, sent) })
 				}
 				// The retry copy is stored: the original can go.
-				w.reject(ctx, name, receiver, original)
+				w.reject(ctx, d, original)
 				return
 			}
 			retryCopyLost = true
@@ -649,13 +782,22 @@ func (w *Worker) fail(ctx context.Context, name string, receiver Receiver, origi
 		w.logger.Error("messenger: message failed and no failure transport is configured; the message is dropped", attrs...)
 	}
 	w.fireFailed(ctx, failed, err, false)
-	w.reject(ctx, name, receiver, original)
+	w.reject(ctx, d, original)
 }
 
 // handleUndecodable deals with a payload the receiver could not decode. It is
 // never dispatched and never retried: it is parked raw in the failure
-// transport when possible, then rejected.
-func (w *Worker) handleUndecodable(ctx context.Context, name string, receiver Receiver, original, received Envelope, message UndecodableMessage) {
+// transport when possible, with the transport it came from, then rejected.
+//
+// A failure transport consumed with itself as failure transport hands such a
+// message back right after it was parked. The rule that keeps this from
+// spinning: the message is parked again (never lost, still counted by the
+// transport) but a payload this run already parked is circulating, which is
+// not progress. handleUndecodable then returns false and the worker does not
+// poll that receiver again before its next idle pause; with
+// WithStopWhenEmpty it stops instead.
+func (w *Worker) handleUndecodable(ctx context.Context, d delivery, original, received Envelope, message UndecodableMessage, state *runState) bool {
+	name := d.name
 	err := message.Err
 	if err == nil {
 		err = &MessageDecodingFailedError{Err: errors.New("undecodable payload")}
@@ -664,21 +806,49 @@ func (w *Worker) handleUndecodable(ctx context.Context, name string, receiver Re
 	if id, ok := Last[TransportMessageIDStamp](original); ok {
 		attrs = append(attrs, "id", id.ID)
 	}
+	// Received from a failure transport, the message keeps its first origin.
+	origin := name
+	if stamp, ok := Last[SentToFailureTransportStamp](original); ok && stamp.OriginalReceiverName != "" {
+		origin = stamp.OriginalReceiverName
+	}
 
-	if raw, ok := w.failureSender.(RawSender); ok {
-		reason := fmt.Sprintf("received from transport %q: %v", name, err)
-		if sendErr := raw.SendRaw(ctx, message.Payload, reason); sendErr != nil {
-			w.logger.Error("messenger: undecodable message could not be sent to the failure transport; leaving it unacknowledged for redelivery",
-				append(attrs, "send_error", sendErr)...)
-			w.fireFailed(ctx, received, err, false)
-			return
+	progress := true
+	reason := fmt.Sprintf("received from transport %q: %v", name, err)
+	var sendErr error
+	parked := true
+	switch sender := w.failureSender.(type) {
+	case RawMessageSender:
+		sendErr = sender.SendRawMessage(ctx, RawMessage{Payload: message.Payload, Reason: reason, OriginalReceiverName: origin})
+	case RawSender:
+		sendErr = sender.SendRaw(ctx, message.Payload, reason)
+	default:
+		parked = false
+	}
+	switch {
+	case sendErr != nil:
+		w.logger.Error("messenger: undecodable message could not be sent to the failure transport; leaving it unacknowledged for redelivery",
+			append(attrs, "send_error", sendErr)...)
+		w.fireFailed(ctx, received, err, false)
+		return true
+	case parked:
+		digest := sha256.Sum256(message.Payload)
+		if _, circulating := state.parked[digest]; circulating {
+			progress = false
+			w.logger.Warn("messenger: undecodable message is back from the failure transport it was parked in; parked again, the transport is not polled before the next pause",
+				attrs...)
+		} else {
+			if len(state.parked) >= maxParkedDigests {
+				clear(state.parked)
+			}
+			state.parked[digest] = struct{}{}
+			w.logger.Error("messenger: undecodable message was sent to the failure transport", attrs...)
 		}
-		w.logger.Error("messenger: undecodable message was sent to the failure transport", attrs...)
-	} else {
+	default:
 		w.logger.Error("messenger: undecodable message is dropped: no failure transport able to store a raw payload is configured", attrs...)
 	}
 	w.fireFailed(ctx, received, err, false)
-	w.reject(ctx, name, receiver, original)
+	w.reject(ctx, d, original)
+	return progress
 }
 
 func (w *Worker) fireFailed(ctx context.Context, env Envelope, err error, willRetry bool) {
@@ -687,10 +857,11 @@ func (w *Worker) fireFailed(ctx context.Context, env Envelope, err error, willRe
 	}
 }
 
-func (w *Worker) reject(ctx context.Context, name string, receiver Receiver, env Envelope) {
-	if err := receiver.Reject(ctx, env); err != nil {
+func (w *Worker) reject(ctx context.Context, d delivery, env Envelope) {
+	d.stopKeepalive()
+	if err := d.receiver.Reject(ctx, env); err != nil {
 		w.logger.Error("messenger: failed message could not be removed from its transport; it may be delivered again",
-			append(w.attrs(name, env), "error", err)...)
+			append(w.attrs(d.name, env), "error", err)...)
 	}
 }
 

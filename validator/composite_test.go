@@ -20,7 +20,7 @@ func TestAll(t *testing.T) {
 		{name: "nil slice", value: []string(nil)},
 		{name: "empty slice", value: []string{}},
 		{name: "valid", value: []string{"ab", "abc"}},
-		{name: "slice", value: []string{"ab", "a", "", "abc"}, want: []string{"[1]", "[2]"}},
+		{name: "slice", value: []string{"ab", "a", "", "abc"}, want: []string{"[1]", "[2]", "[2]"}}, // "" is blank and too short
 		{name: "array", value: [2]string{"a", "ab"}, want: []string{"[0]"}},
 		{name: "pointer to slice", value: &[]string{"a"}, want: []string{"[0]"}},
 		{name: "pointer elements", value: []*string{ptr("a"), nil, ptr("ab")}, want: []string{"[0]", "[1]"}},

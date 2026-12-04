@@ -1,0 +1,32 @@
+framework:
+    messenger:
+        failure_transport: failed
+
+        transports:
+            # Consumed by the Symfony Go service. The JSON serializer is what
+            # makes the messages readable outside of PHP: the default one
+            # writes PHP's own serialization format.
+            go:
+                dsn: '%env(REDIS_DSN)%/go'
+                serializer: messenger.transport.symfony_serializer
+            # Written by the Symfony Go service, consumed here.
+            php:
+                dsn: '%env(REDIS_DSN)%/php'
+                serializer: messenger.transport.symfony_serializer
+                retry_strategy:
+                    max_retries: 0
+            # Consumed by PHP and Go workers at the same time, in the same
+            # consumer group: each worker has its own consumer name.
+            shared:
+                dsn: '%env(REDIS_DSN)%/shared'
+                serializer: messenger.transport.symfony_serializer
+                options:
+                    consumer: '%env(CONSUMER)%'
+            failed:
+                dsn: '%env(REDIS_DSN)%/failed'
+                serializer: messenger.transport.symfony_serializer
+
+        routing:
+            App\Message\OrderPaid: go
+            App\Message\NotForGo: go
+            App\Message\Job: shared

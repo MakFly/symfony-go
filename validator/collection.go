@@ -97,7 +97,7 @@ func (c Choice) Validate(value any, ctx *Context) {
 	}
 
 	if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
-		ctx.unexpected("Choice", "a slice or an array when Multiple is set", value)
+		ctx.unexpected("Choice", "a slice or an array when Multiple is set", "array", value)
 		return
 	}
 	for i := range rv.Len() {
@@ -177,7 +177,7 @@ func (c Count) Validate(value any, ctx *Context) {
 	switch rv.Kind() {
 	case reflect.Slice, reflect.Array, reflect.Map:
 	default:
-		ctx.unexpected("Count", "a slice, an array or a map", value)
+		ctx.unexpected("Count", "a slice, an array or a map", "array", value)
 		return
 	}
 	count := rv.Len()
@@ -235,7 +235,7 @@ func (c Unique) Validate(value any, ctx *Context) {
 		return
 	}
 	if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
-		ctx.unexpected("Unique", "a slice or an array", value)
+		ctx.unexpected("Unique", "a slice or an array", "array", value)
 		return
 	}
 	seen := make(map[any]struct{}, rv.Len())

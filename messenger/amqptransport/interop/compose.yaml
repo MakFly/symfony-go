@@ -1,0 +1,38 @@
+# A Symfony PHP application and a Symfony Go application exchanging messages
+# through the same RabbitMQ. Run it with ./run.sh. Nothing is published on
+# the host.
+name: sfgo-amqp-interop
+
+x-amqp-url: &amqp-url "amqp://guest:guest@rabbitmq:5672"
+
+services:
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 2s
+      timeout: 10s
+      retries: 60
+
+  # bin/console of the Symfony PHP application.
+  php:
+    build: ./php
+    profiles: [tools]
+    environment:
+      AMQP_URL: *amqp-url
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  # bin/console of the Symfony Go application.
+  go:
+    build:
+      context: ../../..
+      dockerfile: messenger/amqptransport/interop/go/Dockerfile
+    profiles: [tools]
+    environment:
+      AMQP_URL: *amqp-url
+      APP_SECRET: example-only-0123456789abcdef0123
+    depends_on:
+      rabbitmq:
+        condition: service_healthy

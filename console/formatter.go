@@ -225,6 +225,10 @@ func (f *Formatter) format(message string, decorated bool) string {
 		if text == "" {
 			return
 		}
+		// Unescaped chunk by chunk, before styling: unescaping the whole
+		// output would also eat the backslash of a hyperlink terminator
+		// (ESC + "\") followed by a literal "<" or ">".
+		text = unescaper.Replace(text)
 		if !decorated || len(stack) == 0 {
 			b.WriteString(text)
 			return
@@ -278,7 +282,7 @@ func (f *Formatter) format(message string, decorated bool) string {
 		}
 	}
 	emit(message[offset:])
-	return unescaper.Replace(b.String())
+	return b.String()
 }
 
 // styleFromTag resolves a tag body ("info", "fg=red;options=bold") to a style.

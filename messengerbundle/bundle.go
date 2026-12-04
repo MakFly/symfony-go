@@ -30,6 +30,8 @@ import (
 	"github.com/MakFly/symfony-go/framework"
 	"github.com/MakFly/symfony-go/messenger"
 	"github.com/MakFly/symfony-go/messenger/doctrinetransport"
+	"github.com/MakFly/symfony-go/messenger/redistransport"
+	"github.com/MakFly/symfony-go/messenger/symfonyserializer"
 )
 
 // BundleName is the name of the bundle, for framework.Requirer.
@@ -66,6 +68,51 @@ type Config struct {
 	order      []string
 	routes     []func(types *messenger.TypeRegistry, routing *messenger.Routing) error
 	phpClasses []func(serializer *doctrinetransport.Serializer) error
+	factories  map[string]TransportFactory
+}
+
+// FactoryContext is what a TransportFactory receives to build a transport.
+type FactoryContext struct {
+	// Name is the name the transport is declared under.
+	Name string
+	// Container gives access to the services of the application: the
+	// database, a logger…
+	Container *di.Container
+	// Symfony is the serializer holding the PHP classes declared with
+	// PHPClass, for the transports that exchange messages with a Symfony
+	// PHP application.
+	Symfony *symfonyserializer.Serializer
+	// Serializer is the JSON serializer of the Go-only transports.
+	Serializer messenger.Serializer
+}
+
+// TransportFactory builds the transport of a DSN.
+type TransportFactory func(dsn string, fc FactoryContext) (messenger.Transport, error)
+
+// TransportFactory registers the factory of the DSNs starting with
+// "<scheme>://". It is how a package outside of the framework module — one
+// that needs a third-party client library — adds its transport:
+//
+//	cfg.TransportFactory("amqp", amqptransport.Factory)
+//	cfg.Transport("orders", "amqp://guest:guest@localhost:5672/%2f/messages")
+//
+// The transports of such schemes are created when the application boots,
+// once the services are available. A factory for a built-in scheme
+// replaces it. Symfony: a service tagged messenger.transport_factory.
+func (c *Config) TransportFactory(scheme string, factory TransportFactory) {
+	if c.factories == nil {
+		c.factories = map[string]TransportFactory{}
+	}
+	c.factories[strings.ToLower(strings.TrimSuffix(scheme, "://"))] = factory
+}
+
+// dsnScheme returns the scheme of a DSN, lowercased, or "".
+func dsnScheme(dsn string) string {
+	scheme, _, found := strings.Cut(dsn, "://")
+	if !found {
+		return ""
+	}
+	return strings.ToLower(scheme)
 }
 
 // Transport declares a transport from its DSN: "sync://", "in-memory://",
@@ -73,7 +120,10 @@ type Config struct {
 // is relative to the project), or "doctrine://default?queue_name=…": the
 // messenger_messages table of the application's database, shared with
 // Symfony PHP applications (it needs the DatabaseBundle, and the PHP class
-// of each message: see PHPClass). Symfony: transports.
+// of each message: see PHPClass), or "redis://…" / "rediss://…": a Redis
+// stream, shared with Symfony PHP applications the same way (see the
+// redistransport package; Redis need not be up at boot). Symfony:
+// transports.
 func (c *Config) Transport(name, dsn string) {
 	if c.transports == nil {
 		c.transports = map[string]string{}
@@ -99,9 +149,9 @@ func Route[M any](c *Config, transports ...string) {
 
 // Bundle is the MessengerBundle.
 // PHPClass declares the PHP class the message type M travels as on the
-// doctrine:// transports, which share their table with a Symfony PHP
-// application: `App\Message\OrderPaid`. The JSON field names of M must be
-// the property names of that class.
+// doctrine:// and redis:// transports, which share their table or stream
+// with a Symfony PHP application: `App\Message\OrderPaid`. The JSON field
+// names of M must be the property names of that class.
 //
 //	cfg.Transport("go", "doctrine://default?queue_name=go")
 //	messengerbundle.Route[OrderPaid](cfg, "go")
@@ -141,10 +191,13 @@ type runtime struct {
 	logger     *slog.Logger
 
 	// The doctrine:// transports need the database, a service that only
-	// exists once the container is built: they are created in Boot.
+	// exists once the container is built: they are created in Boot, like
+	// the transports of the factories registered by the application.
 	senders    messenger.SenderMap
 	doctrine   map[string]string
+	deferred   map[string]string
 	phpClasses *doctrinetransport.Serializer
+	serializer messenger.Serializer
 }
 
 // Build implements framework.Bundle.
@@ -183,14 +236,29 @@ func (mb *Bundle) Build(b *di.Builder, k *framework.Kernel) error {
 	}
 	serializer := messenger.NewJSONSerializer(types)
 	senders := messenger.SenderMap{}
-	rt.senders, rt.doctrine = senders, map[string]string{}
+	rt.senders, rt.doctrine, rt.deferred, rt.serializer = senders, map[string]string{}, map[string]string{}, serializer
 	for _, name := range rt.order {
 		dsn := cfg.transports[name]
 		if dsn == "" {
 			return fmt.Errorf("messenger: the transport %q has an empty DSN; is its environment variable defined?", name)
 		}
+		if _, custom := cfg.factories[dsnScheme(dsn)]; custom {
+			rt.deferred[name] = dsn
+			continue
+		}
 		if (doctrinetransport.Factory{}).Supports(dsn) {
 			rt.doctrine[name] = dsn
+			continue
+		}
+		if (redistransport.Factory{}).Supports(dsn) {
+			// Needs no service, and connects at its first command: created
+			// now, while Redis may well be down.
+			transport, err := redistransport.Factory{Serializer: rt.phpClasses}.Create(dsn, messenger.TransportOptions{Name: name})
+			if err != nil {
+				return fmt.Errorf("messenger: transport %q: %w", name, err)
+			}
+			rt.transports[name] = transport
+			senders[name] = transport
 			continue
 		}
 		transport, err := messenger.NewTransportFromDSN(projectRelativeDSN(dsn, k.ProjectDir()), messenger.TransportOptions{
@@ -233,6 +301,21 @@ func (mb *Bundle) Boot(c *di.Container) error {
 	}
 	if logger, err := di.Get[*slog.Logger](c); err == nil {
 		rt.logger = logger
+	}
+	for _, name := range rt.order {
+		dsn, ok := rt.deferred[name]
+		if !ok {
+			continue
+		}
+		transport, err := rt.config.factories[dsnScheme(dsn)](dsn, FactoryContext{Name: name, Container: c, Symfony: rt.phpClasses, Serializer: rt.serializer})
+		if err == nil && transport == nil {
+			err = errors.New("the factory returned no transport")
+		}
+		if err != nil {
+			return fmt.Errorf("messenger: transport %q: %w", name, err)
+		}
+		rt.transports[name] = transport
+		rt.senders[name] = transport
 	}
 	if len(rt.doctrine) > 0 {
 		db, err := di.Get[*database.DB](c)
@@ -318,6 +401,13 @@ func (rt *runtime) workerOptions(in *console.Input, io *console.Style) ([]messen
 		}
 		opts = append(opts, messenger.WithTimeLimit(time.Duration(seconds)*time.Second))
 	}
+	if in.OptionGiven("keepalive") {
+		seconds, err := in.OptionInt("keepalive")
+		if err != nil || seconds < 0 {
+			return nil, errors.New(`option "keepalive" must be a number of seconds, 0 to disable`)
+		}
+		opts = append(opts, messenger.WithKeepalive(time.Duration(seconds)*time.Second))
+	}
 	opts = append(opts,
 		messenger.OnMessageHandled(func(_ context.Context, env messenger.Envelope) {
 			io.Output().WritelnAt(console.VerbosityVerbose, fmt.Sprintf(" <info>✔</info> handled %T", env.Message()))
@@ -379,6 +469,7 @@ func newConsumeCommand(rt *runtime) console.Command {
 		AddArgument("receivers", console.ArgOptional|console.ArgIsArray, "Names of the receivers/transports to consume in order of priority").
 		AddOption("limit", "l", console.ValueRequired, "Limit the number of received messages").
 		AddOption("time-limit", "t", console.ValueRequired, "The time limit in seconds the worker can handle new messages").
+		AddOption("keepalive", "", console.ValueRequired, "Seconds between two keep-alives of the message being handled, so that a slow handler keeps its message (0 disables, default 30)").
 		AddOption("stop-when-empty", "", console.ValueNone, "Stop once the transports are empty")
 }
 
@@ -460,5 +551,6 @@ func newFailedRetryCommand(rt *runtime) console.Command {
 		return nil
 	}).
 		AddOption("limit", "l", console.ValueRequired, "Limit the number of retried messages").
+		AddOption("keepalive", "", console.ValueRequired, "Seconds between two keep-alives of the message being handled, so that a slow handler keeps its message (0 disables, default 30)").
 		AddOption("time-limit", "t", console.ValueRequired, "The time limit in seconds")
 }

@@ -6,8 +6,13 @@ import (
 )
 
 // UnexpectedTypeError reports that a constraint was applied to a value whose
-// type it does not support, for example [Length] on an int. It is a usage
-// error returned by [Validator.Validate], never a violation.
+// type it does not support, for example [Length] on an int field. It is a
+// usage error returned by [Validator.Validate], not a violation.
+//
+// A value read through an interface, such as a field or an element of type
+// any filled by decoding JSON, has a type chosen by the input rather than by
+// the program: a wrong type there is reported as the violation "This value
+// should be of type {{ type }}." instead, as Symfony does.
 //
 // Symfony: UnexpectedValueException.
 type UnexpectedTypeError struct {

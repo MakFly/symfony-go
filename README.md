@@ -59,7 +59,7 @@ The script downloads the binary of the latest release (macOS and Linux, amd64 an
 
 | Variable | Effect |
 |---|---|
-| `SYMFONY_GO_VERSION=v0.1.3` | Install a specific version instead of the latest one |
+| `SYMFONY_GO_VERSION=v0.1.4` | Install a specific version instead of the latest one |
 | `SYMFONY_GO_INSTALL_DIR=/usr/local/bin` | Install somewhere else than `~/.local/bin` |
 
 Create an application. This needs Go 1.26 or later, and network access to download the framework and the SQLite driver:
@@ -283,6 +283,9 @@ The same as HttpKernel, with typed events. Numbers are listener priorities.
 | `#[AsMessageHandler]`, `MessageBusInterface` | `messengerbundle.Handler`, `messenger.Bus` |
 | `MESSENGER_TRANSPORT_DSN`, `messenger:consume` | `cfg.Transport("async", dsn)`, `messenger:consume` |
 | `doctrine://default?queue_name=…` transport | identical: same table, same message format (see below) |
+| `redis://…/stream/group/consumer` transport | identical: same stream entries, shared consumer groups |
+| `amqp://…/%2f/messages` transport | identical topology and delay queues, in its own module `messenger/amqptransport` |
+| `messenger:consume --keepalive` | `messenger:consume --keepalive=30` (on by default) |
 | `HttpClientInterface`, `retry_failed`, `MockHttpClient` | `httpclient.Client`, `httpclient.WithRetry`, `httpclient.MockTransport` |
 | `framework.trusted_hosts` | `cfg.TrustedHosts` |
 | `WebTestCase`, `KernelBrowser`, `loginUser()` | `framework.BootTest`, `browserkit.Client`, `securitybundle.LoginUser` |
@@ -304,7 +307,10 @@ The same as HttpKernel, with typed events. Numbers are listener priorities.
 | `validator` | about forty constraints, with Symfony's messages and codes | Validator |
 | `security` (+ `passwordhasher`, `csrf`) | users, roles, voters, PBKDF2 hashing, CSRF tokens | Security Core, PasswordHasher, Security CSRF |
 | `messenger` | bus, handlers, middleware, `sync`, `in-memory` and `file` transports, worker, retries | Messenger |
-| `messenger/doctrinetransport` | transport on Symfony's `messenger_messages` table, in Symfony's JSON format (PostgreSQL, MySQL, MariaDB, SQLite) | Doctrine Messenger bridge, `symfony_serializer` |
+| `messenger/symfonyserializer` | the message format of Symfony's JSON serializer: body, PHP class and stamps in headers | `messenger.transport.symfony_serializer` |
+| `messenger/doctrinetransport` | transport on Symfony's `messenger_messages` table (PostgreSQL, MySQL, MariaDB, SQLite) | Doctrine Messenger bridge |
+| `messenger/redistransport` | transport on Redis Streams and consumer groups, with a built-in client | Redis Messenger bridge |
+| `messenger/amqptransport` | transport for RabbitMQ, with Symfony's exchange, queues and delay queues; a separate Go module, as it needs a client library | AMQP Messenger bridge |
 | `httpclient` | client for calling other services: timeout, size limit, errors for 4xx/5xx, retries, circuit breaker, mock transport | HttpClient |
 | `database` | connection from `DATABASE_URL`, transactions, generic repositories, migrations (SQLite, PostgreSQL, MySQL) | Doctrine DBAL, Migrations, and part of the ORM |
 | `framework` | Kernel, FrameworkBundle (HTTP core), `AbstractController`, error pages, commands | FrameworkBundle |
@@ -358,6 +364,20 @@ messengerbundle.New(func(cfg *messengerbundle.Config) {
 	messengerbundle.PHPClass[OrderPaid](cfg, `App\Message\OrderPaid`)
 })
 ```
+
+Two other transports speak to Symfony the same way, when the applications do not share a database:
+
+```go
+// Redis Streams: built in.
+cfg.Transport("go", "redis://localhost:6379/messages/symfony")
+
+// RabbitMQ: its own module, as it needs a client library.
+//   go get github.com/MakFly/symfony-go/messenger/amqptransport
+cfg.TransportFactory("amqp", amqptransport.Factory) // and "amqps" for TLS
+cfg.Transport("go", "amqp://guest:guest@localhost:5672/%2f/messages")
+```
+
+Each has its own check against a real Symfony application, next to its code: `messenger/redistransport/interop` and `messenger/amqptransport/interop`.
 
 Then `bin/console messenger:consume go` handles what PHP dispatched. A handler that calls a third party uses `httpclient`, which retries what is safe to retry and stops calling a service that is down:
 
@@ -447,7 +467,10 @@ The full method, the tables for 1, 64 and 256 connections and the raw output of 
 - **Missing components**: Form, Translation, Mailer, Cache, Serializer, HttpClient, Scheduler, Workflow, the profiler and debug toolbar, `make:*` commands.
 - **Security**: no "remember me", no login throttling, no impersonation (`switch_user`). Put a rate limiter in front of the login endpoint. Logout answers any request to its path, without CSRF token, as Symfony does by default.
 - **Sessions**: no locking; two concurrent requests from the same visitor overwrite each other, the last one saved wins.
-- **Messenger**: the durable transports are a local directory (`file://`) and the database (`doctrine://`, on PostgreSQL, MySQL 8.0+, MariaDB 10.6+ and SQLite); no AMQP nor Redis. A handler slower than the redelivery timeout (one hour by default) gets its message delivered a second time: there is no keep-alive.
+- **Messenger**: delivery is at least once on every transport, so a handler must tolerate being run twice. A worker that dies keeps its message until the transport's redelivery timeout; a handler that is merely slow keeps it through keep-alives, on by default (file, database, Redis).
+- **Compatibility with Symfony is checked against Symfony 8.1**, the version the examples install. The transports were written from the 7.4 sources, whose stored formats are the same, but no 7.4 application was run against them.
+- **Redis transport**: a single server only — no Sentinel, no Cluster — and only the PHP serializer of phpredis or none. Each worker needs its own consumer name: Go generates one, PHP workers must set the `consumer` option themselves.
+- **AMQP transport**: configured from the DSN only, and it refuses the Symfony options it does not support (exchange bindings and flags, queue flags, `persistent`, the read, write and RPC timeouts, `sasl_method`). Delays are capped at about 48 days, RabbitMQ's limit, and a handler slower than the broker's `consumer_timeout` has its message delivered again: AMQP has no keep-alive.
 - **HttpClient**: responses are read entirely in memory, there is no streaming and no multiplexing.
 - **Templates**: the syntax is that of `html/template`, not Twig (no `|` filters, no `parent()`).
 - **Hashing**: PBKDF2-SHA256 only, because bcrypt and argon2 are not in the standard library.
@@ -487,9 +510,21 @@ examples/symfony-interop/run.sh                 # both frameworks, end to end, o
 DB=mysql examples/symfony-interop/run.sh        # the same on MySQL
 ```
 
+The Redis and RabbitMQ transports, against real servers and against a real Symfony application:
+
+```sh
+docker run -d --name sfgo-redis -p 127.0.0.1:56379:6379 redis:7-alpine
+TEST_REDIS_URL=redis://127.0.0.1:56379 go test -race ./messenger/redistransport/... ./messengerbundle/
+messenger/redistransport/interop/run.sh
+
+docker run -d --name sfgo-rabbit -p 127.0.0.1:55672:5672 rabbitmq:4-management-alpine
+(cd messenger/amqptransport && TEST_AMQP_URL=amqp://guest:guest@127.0.0.1:55672/ go test -race ./...)
+messenger/amqptransport/interop/run.sh
+```
+
 The test of `skeleton` installs an application in a temporary directory, then runs `go mod tidy`, `go vet`, `go test` and the migration commands in it: a generated application is verified on every run.
 
-`database/sqlitetest`, `database/pgtest` and `database/mysqltest` are separate Go modules: they need a driver, which the framework module must not ship.
+`database/sqlitetest`, `database/pgtest` and `database/mysqltest` are separate Go modules: they need a driver, which the framework module must not ship. So is `messenger/amqptransport`, the one package applications import that has a third-party dependency.
 
 Two scripts verify the distribution without publishing anything:
 
@@ -507,6 +542,21 @@ What each version brought, most recent first. The binaries and their checksums a
 ### Unreleased
 
 Nothing yet.
+
+### v0.1.4 — 4 December 2026
+
+- **Redis transport** (`redis://`): Redis Streams and consumer groups, compatible with Symfony's Redis transport, with a client written on the standard library.
+- **AMQP transport** (`amqp://`), in its own module `messenger/amqptransport` (tagged `messenger/amqptransport/v0.1.4`): compatible with Symfony's AMQP transport, delayed messages and retries included.
+- **Keep-alive**: a worker keeps the message a slow handler is working on, every 30 seconds by default (`messenger:consume --keepalive`), instead of letting it be delivered to a second worker.
+- `messengerbundle`: `cfg.TransportFactory` lets a package outside of the framework add its transport.
+- Fixes in `messenger`: an undecodable message parked in the failure transport keeps its origin, and no longer spins when that transport is consumed with itself.
+
+To check before upgrading:
+
+- **`Length` now measures the empty string**, as Symfony does: `Length{Min: 12}` rejects `""`, and therefore a `string` field missing from the input. Use a `*string` for an optional field with a minimum length.
+- **The 422 response no longer echoes values**: `{{ value }}` and `{{ compared_value }}` are shown as `***` in `title` and `detail` and removed from `parameters`, so that a password confirmation does not send the password back. The full message stays available server-side.
+- A value of the wrong type in loosely typed input (`any`, `map[string]any`) is a violation answered 422, and a payload nested too deeply is a 400; both were a 500.
+- Keep-alive is on by default: a long handler adds one write to its transport every 30 seconds. `--keepalive=0` turns it off.
 
 ### v0.1.3 — 4 December 2026
 

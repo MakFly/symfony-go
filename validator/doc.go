@@ -37,6 +37,22 @@
 // the receiver: validator.GreaterThan{Value: s.StartsAt} compares against
 // another field, which is what Symfony's propertyPath option does.
 //
+// Constraints runs on the data being validated, so it must not dereference a
+// pointer the input may leave nil. This includes a Constraints method
+// promoted from an embedded pointer: with type Post struct{ *Base }, a body
+// that omits the fields of Base leaves Post.Base nil, Go calls the promoted
+// (*Base).Constraints on a nil receiver, and &b.ID panics. The validator
+// cannot tell a promoted method from a declared one through reflection, so it
+// cannot skip it. Embed Base by value, or declare Constraints on Post and
+// guard the pointer:
+//
+//	func (p *Post) Constraints(m *validator.Metadata) {
+//		if p.Base != nil {
+//			p.Base.Constraints(m)
+//		}
+//		m.Property(&p.Title, validator.NotBlank{})
+//	}
+//
 // # Validating
 //
 //	v := validator.New()
@@ -58,8 +74,12 @@
 // As in Symfony, every constraint except [NotBlank], [NotNull], [IsNull] and
 // [Blank] ignores null values: an untyped nil, a nil pointer or a nil
 // interface. Pointers to scalars (*string, *int) are dereferenced before
-// validation. String constraints also ignore the empty string, the Go zero
-// value of an absent field; use [NotBlank] to forbid emptiness.
+// validation. As in Symfony too, the string constraints ([Email], [URL],
+// [Regex], [UUID], [IP], [Hostname], [JSON], [Date], [DateTime], [Time]) also
+// ignore the empty string, the Go zero value of an absent field; use
+// [NotBlank] to forbid emptiness. [Length] is the exception, as in Symfony
+// since 6.0: Length{Min: 3} rejects "". Declare an optional field that has a
+// minimum length as a *string, which stays nil when the input omits it.
 //
 // A nil slice or map is null for [NotNull], [IsNull] and [NotBlank], and an
 // empty collection for the collection constraints ([Count], [Choice] with

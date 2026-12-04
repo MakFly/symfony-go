@@ -87,12 +87,21 @@
 //     WithMaxStaleRedeliveries (three by default) it is failed without being
 //     handled again.
 //
+//   - Slow handlers. While a message is being handled, the worker tells a
+//     receiver implementing Keepaliver (the file and Doctrine transports) that
+//     it is still in progress, every 30 seconds by default (WithKeepalive), so
+//     that it is not redelivered to a second worker when the handler outlasts
+//     the redelivery timeout. That timeout must be longer than the interval.
+//
 //   - Corrupted payloads. A payload that cannot be decoded (malformed body,
 //     unknown message type) is surfaced by the receiver as an UndecodableMessage.
 //     The worker never dispatches it: it stores the raw payload in the failure
 //     transport when that transport implements RawSender (the file and in-memory
-//     transports do), otherwise logs and drops it, then rejects it. It is never retried in
-//     a loop.
+//     transports do), with the name of the transport it came from when it
+//     implements RawMessageSender, otherwise logs and drops it, then rejects it.
+//     It is never retried in a loop: a failure transport consumed with itself
+//     as failure transport parks such a message again at most once per idle
+//     pause of the worker, and never loses it.
 //
 //   - Shutdown. Cancelling the context given to Worker.Run (or calling
 //     Worker.Stop) lets the message being handled finish: handlers receive a

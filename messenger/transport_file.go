@@ -70,7 +70,10 @@ const (
 // delivered again with a StaleRedeliveryStamp counting these redeliveries.
 // This is how a message survives the crash of the worker handling it. It
 // also means a handler slower than the visibility timeout sees its message
-// delivered to a second worker: size the timeout above the slowest handler.
+// delivered to a second worker, unless the claim is refreshed: the transport
+// implements Keepaliver, which the worker calls while the handler runs (see
+// WithKeepalive, whose interval must stay well below the visibility
+// timeout). Without keep-alive, size the timeout above the slowest handler.
 //
 // # Guarantees and limits
 //
@@ -159,9 +162,15 @@ func (t *FileTransport) Dir() string { return t.dir }
 
 // fileClaimStamp identifies the claimed file of a received message. It is
 // unexported so that only this transport can produce it, and it is never
-// serialized.
+// serialized. The name changes when Keepalive refreshes the claim: every copy
+// of the envelope shares it.
 type fileClaimStamp struct {
-	dir  string
+	dir   string
+	claim *fileClaim
+}
+
+type fileClaim struct {
+	mu   sync.Mutex
 	name string
 }
 
@@ -173,6 +182,9 @@ type fileRecord struct {
 	AvailableAt time.Time `json:"available_at"`
 	// Reason is set for payloads stored with SendRaw.
 	Reason string `json:"reason,omitempty"`
+	// OriginalReceiverName is set for payloads stored with SendRawMessage:
+	// the transport the message failed on.
+	OriginalReceiverName string `json:"original_receiver_name,omitempty"`
 	// Encoding is "json" when Body is the serializer's output embedded as
 	// is, "base64" when the output was not JSON and Body is a base64 string.
 	Encoding string          `json:"encoding"`
@@ -325,7 +337,7 @@ func (t *FileTransport) Send(ctx context.Context, env Envelope) (Envelope, error
 		return env, err
 	}
 	delay, _ := Last[DelayStamp](env)
-	id, err := t.write(payload, delay.Delay, "")
+	id, err := t.write(payload, delay.Delay, RawMessage{})
 	if err != nil {
 		return env, err
 	}
@@ -337,14 +349,23 @@ func (t *FileTransport) Send(ctx context.Context, env Envelope) (Envelope, error
 // transport keep corrupted or unknown messages for inspection: they come back
 // from Get as UndecodableMessage until the consumer is able to decode them.
 func (t *FileTransport) SendRaw(ctx context.Context, payload []byte, reason string) error {
+	return t.SendRawMessage(ctx, RawMessage{Payload: payload, Reason: reason})
+}
+
+// SendRawMessage is SendRaw keeping the origin of the payload: the message
+// comes back from Get with a SentToFailureTransportStamp naming
+// raw.OriginalReceiverName, unless its decoded envelope already has one. It
+// implements RawMessageSender.
+func (t *FileTransport) SendRawMessage(ctx context.Context, raw RawMessage) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_, err := t.write(payload, 0, reason)
+	_, err := t.write(raw.Payload, 0, raw)
 	return err
 }
 
-func (t *FileTransport) write(payload []byte, delay time.Duration, reason string) (string, error) {
+// write stores payload; raw carries the reason and origin of a raw payload.
+func (t *FileTransport) write(payload []byte, delay time.Duration, raw RawMessage) (string, error) {
 	if err := t.ensureReady(); err != nil {
 		return "", err
 	}
@@ -372,7 +393,9 @@ func (t *FileTransport) write(payload []byte, delay time.Duration, reason string
 		ID:          id,
 		EnqueuedAt:  time.Unix(0, enqueuedAt).UTC(),
 		AvailableAt: time.Unix(0, availableAt).UTC(),
-		Reason:      reason,
+		Reason:      raw.Reason,
+
+		OriginalReceiverName: raw.OriginalReceiverName,
 	}
 	if json.Valid(payload) {
 		record.Encoding, record.Body = "json", payload
@@ -499,7 +522,7 @@ func (t *FileTransport) Get(ctx context.Context) ([]Envelope, error) {
 		}
 		env := t.decode(data).With(
 			TransportMessageIDStamp{ID: parsed.id},
-			fileClaimStamp{dir: t.dir, name: claim},
+			fileClaimStamp{dir: t.dir, claim: &fileClaim{name: claim}},
 		)
 		if parsed.redeliveries > 0 {
 			env = env.With(StaleRedeliveryStamp{Count: parsed.redeliveries})
@@ -599,15 +622,16 @@ func (t *FileTransport) decode(data []byte) Envelope {
 		if !errors.As(err, &decodingErr) {
 			err = &MessageDecodingFailedError{Err: err}
 		}
-		return NewEnvelope(UndecodableMessage{Payload: payload, Err: err})
-	}
-	if env.Message() == nil {
-		return NewEnvelope(UndecodableMessage{
+		env = NewEnvelope(UndecodableMessage{Payload: payload, Err: err})
+	} else if env.Message() == nil {
+		env = NewEnvelope(UndecodableMessage{
 			Payload: payload,
 			Err:     &MessageDecodingFailedError{Err: errors.New("the serializer decoded an envelope without message")},
 		})
 	}
-	return stripTransportStamps(env)
+	// Even an undecodable message keeps its origin, so that the worker can
+	// park it again under the same one.
+	return withOrigin(stripTransportStamps(env), record.OriginalReceiverName)
 }
 
 // Ack deletes a message received from this transport. It returns ErrClaimLost
@@ -625,17 +649,75 @@ func (t *FileTransport) Reject(_ context.Context, env Envelope) error {
 }
 
 func (t *FileTransport) release(env Envelope) error {
-	claim, ok := Last[fileClaimStamp](env)
-	if !ok || claim.dir != t.dir {
-		return fmt.Errorf("%w: the envelope was not received from this file transport", ErrMessageNotFound)
+	claim, err := t.claimOf(env)
+	if err != nil {
+		return err
 	}
-	err := os.Remove(filepath.Join(t.dir, fileProcessingDir, claim.name))
+	claim.mu.Lock()
+	defer claim.mu.Unlock()
+	err = os.Remove(filepath.Join(t.dir, fileProcessingDir, claim.name))
 	if errors.Is(err, fs.ErrNotExist) {
 		return ErrClaimLost
 	}
 	if err != nil {
 		return fmt.Errorf("messenger: file transport: deleting message: %w", err)
 	}
+	return nil
+}
+
+func (t *FileTransport) claimOf(env Envelope) (*fileClaim, error) {
+	stamp, ok := Last[fileClaimStamp](env)
+	if !ok || stamp.dir != t.dir || stamp.claim == nil {
+		return nil, fmt.Errorf("%w: the envelope was not received from this file transport", ErrMessageNotFound)
+	}
+	return stamp.claim, nil
+}
+
+// Keepalive refreshes the claim of a message being handled, so that it is
+// not redelivered when its handling lasts longer than the visibility
+// timeout: the claimed file is renamed with the current time as its claim
+// time. The rename is atomic: if another worker requeues the expired claim at
+// the same moment, exactly one of them succeeds. Keepalive returns
+// ErrClaimLost (which wraps ErrMessageNotFound) when the claim no longer
+// exists. It implements Keepaliver.
+//
+// An expired claim that no worker has requeued yet is still refreshed: the
+// message was not delivered to anyone else.
+func (t *FileTransport) Keepalive(ctx context.Context, env Envelope) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	claim, err := t.claimOf(env)
+	if err != nil {
+		return err
+	}
+	claim.mu.Lock()
+	defer claim.mu.Unlock()
+	parsed, claimedAt, ok := parseClaimFileName(claim.name)
+	if !ok {
+		return fmt.Errorf("%w: malformed claim %q", ErrMessageNotFound, claim.name)
+	}
+	now := max(t.clock.Now().UnixNano(), 0)
+	if now <= claimedAt {
+		// Nothing to push back; only check that the claim is still ours.
+		if _, err := os.Stat(filepath.Join(t.dir, fileProcessingDir, claim.name)); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return ErrClaimLost
+			}
+			return fmt.Errorf("messenger: file transport: refreshing a claim: %w", err)
+		}
+		return nil
+	}
+	renamed := claimFileName(parsed.String(), now)
+	processingDir := filepath.Join(t.dir, fileProcessingDir)
+	err = os.Rename(filepath.Join(processingDir, claim.name), filepath.Join(processingDir, renamed))
+	if errors.Is(err, fs.ErrNotExist) {
+		return ErrClaimLost
+	}
+	if err != nil {
+		return fmt.Errorf("messenger: file transport: refreshing a claim: %w", err)
+	}
+	claim.name = renamed
 	return nil
 }
 

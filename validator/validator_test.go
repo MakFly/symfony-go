@@ -129,6 +129,7 @@ func TestValidateStruct(t *testing.T) {
 		{name: "zero value", value: signUp{}, want: []string{
 			"email " + validator.CodeNotBlankIsBlank,
 			"password " + validator.CodeNotBlankIsBlank,
+			"password " + validator.CodeLengthTooShort,
 			"address.city " + validator.CodeNotBlankIsBlank,
 		}},
 		{name: "invalid pointer", value: &invalid, want: want},
@@ -608,7 +609,7 @@ func TestWithPropertyNamer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := paths(violations), []string{"ID", "ROLE"}; !slices.Equal(got, want) {
+	if got, want := paths(violations), []string{"ID", "ROLE", "ID"}; !slices.Equal(got, want) {
 		t.Errorf("paths = %q, want %q", got, want)
 	}
 
@@ -751,8 +752,8 @@ func TestContextCancellation(t *testing.T) {
 		}
 		var nilValidator *validator.Validator
 		violations, err = nilValidator.Validate(context.Background(), &signUp{})
-		if err != nil || len(violations) != 3 {
-			t.Errorf("Validate = %v, %v, want three violations", violations, err)
+		if err != nil || len(violations) != 4 {
+			t.Errorf("Validate = %v, %v, want four violations", violations, err)
 		}
 	})
 }

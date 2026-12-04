@@ -27,6 +27,10 @@ type Context struct {
 	// ref is the addressable location of value when it is known. Cascading
 	// into a struct held by value uses it instead of a copy.
 	ref reflect.Value
+	// loose is set when value was read through an interface (a field or an
+	// element of type any, as decoded JSON gives): its type then depends on
+	// the input rather than on the program.
+	loose bool
 }
 
 // Context returns the context.Context given to [Validator.Validate].
@@ -81,7 +85,7 @@ func (c *Context) BuildViolation(message string) *ViolationBuilder {
 //
 // Symfony: $context->getValidator()->inContext($context)->atPath(...)->validate(...).
 func (c *Context) Validate(value any, subPath string, constraints ...Constraint) {
-	child := &Context{exec: c.exec, object: c.object, path: joinPath(c.path, subPath), value: value}
+	child := &Context{exec: c.exec, object: c.object, path: joinPath(c.path, subPath), value: value, loose: c.loose}
 	if len(constraints) == 0 {
 		child.cascade(value)
 		return
@@ -123,10 +127,20 @@ func (c *Context) run(constraints []Constraint) {
 // element validates one element of the current value, found at ref.
 func (c *Context) element(ref reflect.Value, subPath string, constraints []Constraint) {
 	child := &Context{exec: c.exec, object: c.object, path: joinPath(c.path, subPath), value: ref.Interface()}
+	child.loose = c.loose || holdsInterface(ref.Type())
 	if ref.CanAddr() {
 		child.ref = ref
 	}
 	child.run(constraints)
+}
+
+// holdsInterface reports whether t is an interface, or a pointer to one: the
+// dynamic type of the values it holds is not known to the program.
+func holdsInterface(t reflect.Type) bool {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t.Kind() == reflect.Interface
 }
 
 // capture runs fn and returns the violations it reported, without adding them
@@ -140,7 +154,22 @@ func (c *Context) capture(fn func()) ViolationList {
 	return captured
 }
 
-func (c *Context) unexpected(constraint, expected string, value any) {
+// unexpected reports a value of a type the constraint does not support.
+// expected describes the supported Go types for the usage error; typ names
+// them for the violation, in Symfony's vocabulary.
+//
+// A value read through an interface has a type chosen by the input, as when
+// JSON is decoded into any: it gets the violation Symfony reports for an
+// UnexpectedValueException. Any other value has the static type of its field
+// or element, so applying the wrong constraint to it is a programming error.
+func (c *Context) unexpected(constraint, expected, typ string, value any) {
+	if c.loose {
+		// Symfony: RecursiveContextualValidator, which sets no code.
+		c.BuildViolation("This value should be of type {{ type }}.").
+			SetParameter("{{ type }}", typ).
+			Add()
+		return
+	}
 	c.Fail(&UnexpectedTypeError{Constraint: constraint, Expected: expected, Value: value})
 }
 
@@ -176,7 +205,7 @@ func (c *Context) cascadeValue(rv reflect.Value, strict bool) {
 	c.exec.depth++
 	defer func() { c.exec.depth-- }()
 	if c.exec.depth > maxCascadeDepth {
-		c.Fail(errMaxDepth)
+		c.Fail(ErrMaxDepth)
 		return
 	}
 
@@ -195,7 +224,7 @@ func (c *Context) cascadeValue(rv reflect.Value, strict bool) {
 		}
 	default:
 		if strict {
-			c.unexpected("Valid", "a struct, a pointer to a struct, or a slice, array or map of them", rv.Interface())
+			c.unexpected("Valid", "a struct, a pointer to a struct, or a slice, array or map of them", "array", rv.Interface())
 		}
 	}
 }
@@ -239,6 +268,7 @@ func (c *Context) validateStruct(rv reflect.Value) {
 			child.path = joinPath(c.path, entry.path)
 			child.value = entry.field.Interface()
 			child.ref = entry.field
+			child.loose = holdsInterface(entry.field.Type())
 		}
 		child.run(entry.constraints)
 		if c.exec.err != nil {
@@ -325,6 +355,7 @@ func (b *ViolationBuilder) Add() {
 		InvalidValue:    b.invalidValue,
 		Code:            b.code,
 		Constraint:      b.ctx.constraint,
+		template:        text,
 	})
 }
 

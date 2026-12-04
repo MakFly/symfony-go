@@ -69,17 +69,19 @@ func cascadable(kind reflect.Kind) bool {
 }
 
 // stringValue extracts the string validated by a string constraint: a string
-// kind, a []byte or a fmt.Stringer. null is true for a null value; ok is
-// false when value is none of them.
-func stringValue(value any) (s string, null, ok bool) {
+// kind, a fmt.Stringer or a []byte. A named byte slice with a String method,
+// such as net.IP, is read through that method; any other byte slice is read
+// as raw text. null is true for a null value; ok is false when value is none
+// of them. err reports a String method that panicked.
+func stringValue(value any) (s string, null, ok bool, err error) {
 	if value == nil {
-		return "", true, false
+		return "", true, false, nil
 	}
 	rv := reflect.ValueOf(value)
 	var stringer fmt.Stringer
 	for hops := 0; rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface; hops++ {
 		if rv.IsNil() || hops >= maxIndirections {
-			return "", true, false
+			return "", true, false, nil
 		}
 		if st, isStringer := rv.Interface().(fmt.Stringer); isStringer && stringer == nil {
 			// Remember methods declared on the pointer receiver.
@@ -87,26 +89,39 @@ func stringValue(value any) (s string, null, ok bool) {
 		}
 		rv = rv.Elem()
 	}
-	switch {
-	case rv.Kind() == reflect.String:
-		return rv.String(), false, true
-	case rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8:
-		return string(rv.Bytes()), false, true
+	if rv.Kind() == reflect.String {
+		return rv.String(), false, true, nil
 	}
 	if st, isStringer := rv.Interface().(fmt.Stringer); isStringer {
-		return st.String(), false, true
+		stringer = st
 	}
 	if stringer != nil {
-		return stringer.String(), false, true
+		s, err := callString(stringer)
+		return s, false, err == nil, err
 	}
-	return "", false, false
+	if rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8 {
+		return string(rv.Bytes()), false, true, nil
+	}
+	return "", false, false, nil
+}
+
+// callString calls the String method of st, which is user code run on input
+// data: a method promoted from a nil embedded pointer, for example, panics.
+// The panic is turned into an error so that it cannot crash the validation.
+func callString(st fmt.Stringer) (s string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("the String method of %T panicked: %v", st, r)
+		}
+	}()
+	return st.String(), nil
 }
 
 // FormatValue returns the representation of value used for the "{{ value }}"
 // parameter of violation messages: strings are wrapped in double quotes, nil
 // is "null", booleans are "true" and "false", numbers are printed as is, times
 // as "2006-01-02 15:04:05", collections as "array" and other values with
-// their String method, or "object" without one.
+// their String method, or "object" without one or when it panics.
 //
 // Symfony: ConstraintValidator::formatValue().
 func FormatValue(value any) string {
@@ -120,11 +135,16 @@ func FormatValue(value any) string {
 	if rv.Kind() == reflect.String {
 		return `"` + rv.String() + `"`
 	}
+	// A String method that panics falls back to the description of the kind:
+	// rendering a violation message must not crash the validation.
 	if st, isStringer := value.(fmt.Stringer); isStringer {
-		return st.String()
-	}
-	if st, isStringer := rv.Interface().(fmt.Stringer); isStringer {
-		return st.String()
+		if s, err := callString(st); err == nil {
+			return s
+		}
+	} else if st, isStringer := rv.Interface().(fmt.Stringer); isStringer {
+		if s, err := callString(st); err == nil {
+			return s
+		}
 	}
 	switch rv.Kind() {
 	case reflect.Bool:

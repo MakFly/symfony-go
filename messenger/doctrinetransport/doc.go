@@ -44,8 +44,15 @@
 // delivered_at column, in one statement that skips the rows other workers
 // are claiming, and deleted when acknowledged. A worker that dies keeps its
 // claim until RedeliverTimeout (one hour by default) has passed, then the
-// message is delivered again: a handler must finish within that time, and
-// must tolerate being run twice.
+// message is delivered again: a handler must tolerate being run twice. A
+// handler that runs longer than that time keeps its message as long as the
+// worker refreshes the claim with Keepalive (messenger.WithKeepalive, on by
+// default, whose interval must stay well below RedeliverTimeout); without
+// it, the handler must finish within that time.
+//
+// A message the worker cannot decode is parked in the failure queue with its
+// original body and headers, plus Symfony's SentToFailureTransportStamp
+// naming the queue it came from, which a PHP worker reads too.
 //
 // Send joins the database transaction of its context, when there is one:
 // a message dispatched inside db.Transaction is stored if and only if the

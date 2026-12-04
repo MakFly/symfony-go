@@ -54,7 +54,7 @@ func (k comparison) validate(ctx *Context, value, compared any, message string) 
 	ord, ordered := compareValues(rv, cv)
 	if !ordered {
 		if !k.equality {
-			ctx.unexpected(k.name, "a value comparable with "+cv.Type().String()+" (numbers, strings or times on both sides)", value)
+			ctx.unexpected(k.name, "a value comparable with "+cv.Type().String()+" (numbers, strings or times on both sides)", typeName(cv), value)
 			return
 		}
 		ord = ordUnordered
@@ -401,7 +401,7 @@ func (c DivisibleBy) Validate(value any, ctx *Context) {
 	}
 	n, ok := numberOf(rv)
 	if !ok {
-		ctx.unexpected("DivisibleBy", "a number", value)
+		ctx.unexpected("DivisibleBy", "a number", "numeric", value)
 		return
 	}
 	if divisible(n, divisor) {
@@ -510,5 +510,20 @@ func (c Range) incomparable(ctx *Context, value any, rv, bound reflect.Value) {
 			Add()
 		return
 	}
-	ctx.unexpected("Range", "a value comparable with "+bound.Type().String()+" (numbers, strings or times on both sides)", value)
+	ctx.unexpected("Range", "a value comparable with "+bound.Type().String()+" (numbers, strings or times on both sides)", typeName(bound), value)
+}
+
+// typeName names the type of the values comparable with v, in the
+// vocabulary of the "This value should be of type {{ type }}." violation.
+func typeName(v reflect.Value) string {
+	if _, isTime := asTime(v); isTime {
+		return "datetime"
+	}
+	if _, isNumber := numberOf(v); isNumber {
+		return "numeric"
+	}
+	if v.Kind() == reflect.String {
+		return "string"
+	}
+	return v.Type().String()
 }

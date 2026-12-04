@@ -160,6 +160,15 @@ func NewMigrator(db *DB, migrations []Migration) (*Migrator, error) {
 	return &Migrator{db: db, migrations: sorted, table: "migration_versions", now: time.Now}, nil
 }
 
+// partialNote warns, on MySQL, that a failed migration is not undone: the
+// operator has to know before running it again.
+func (m *Migrator) partialNote() string {
+	if m.db.dialect == MySQL {
+		return " and may be partially applied (MySQL commits each schema change at once): repair the schema by hand before migrating again"
+	}
+	return ""
+}
+
 func (m *Migrator) ensureTable(ctx context.Context) error {
 	// Text columns only, so that the same statement works everywhere.
 	_, err := m.db.Exec(ctx, "CREATE TABLE IF NOT EXISTS "+m.db.dialect.quote(m.table)+
@@ -269,7 +278,7 @@ func (m *Migrator) Up(ctx context.Context) ([]string, error) {
 			return err
 		})
 		if err != nil {
-			return done, fmt.Errorf("database: the migration %s failed: %w", migration.Version, err)
+			return done, fmt.Errorf("database: the migration %s failed%s: %w", migration.Version, m.partialNote(), err)
 		}
 		done = append(done, migration.Version)
 	}
@@ -304,7 +313,7 @@ func (m *Migrator) Down(ctx context.Context, steps int) ([]string, error) {
 			return err
 		})
 		if err != nil {
-			return done, fmt.Errorf("database: reverting the migration %s failed: %w", migration.Version, err)
+			return done, fmt.Errorf("database: reverting the migration %s failed%s: %w", migration.Version, m.partialNote(), err)
 		}
 		done = append(done, migration.Version)
 	}

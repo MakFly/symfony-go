@@ -1,6 +1,6 @@
 # Build context: this directory.
 FROM dunglas/frankenphp:1-php8.5-trixie
-RUN install-php-extensions pdo_pgsql intl zip opcache
+RUN install-php-extensions pdo_pgsql pdo_mysql intl zip opcache
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
 ENV COMPOSER_ALLOW_SUPERUSER=1
 WORKDIR /app
@@ -15,5 +15,5 @@ RUN find /app -mindepth 1 -delete \
 COPY overlay/ /app/
 ENV APP_ENV=prod APP_DEBUG=0
 RUN composer dump-autoload --classmap-authoritative --no-dev \
- && DATABASE_URL="postgresql://app:app@postgres:5432/app?serverVersion=17&charset=utf8" php bin/console cache:clear
+ && DATABASE_URL="postgresql://app:app@database:5432/app?serverVersion=17&charset=utf8" php bin/console cache:clear
 ENTRYPOINT ["php", "bin/console"]

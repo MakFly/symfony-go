@@ -42,6 +42,14 @@ goreleaser check
 goreleaser release --snapshot --clean --skip=publish
 ```
 
+## Tenir le README à jour
+
+Le README suit les releases. Avant de taguer :
+
+- dans la section « Release history », renommer « Unreleased » en `vX.Y.Z — date` et rouvrir une section « Unreleased » vide ;
+- y signaler tout changement de comportement qui demande une action à la mise à jour ;
+- mettre à jour les numéros de version cités en exemple (`SYMFONY_GO_VERSION=…`) et les limites que la version lève.
+
 ## Taguer
 
 ```sh

@@ -1,11 +1,14 @@
 # A Symfony PHP application and a Symfony Go service exchanging messages
 # through the same database. Run it with ./run.sh.
+#
+# The database is PostgreSQL; add compose.mysql.yaml to use MySQL instead:
+#   docker compose -f compose.yaml -f compose.mysql.yaml …
 name: symfony-interop
 
-x-database-url: &database-url "postgresql://app:app@postgres:5432/app?serverVersion=17&charset=utf8"
+x-database-url: &database-url "postgresql://app:app@database:5432/app?serverVersion=17&charset=utf8"
 
 services:
-  postgres:
+  database:
     image: postgres:17-alpine
     environment:
       # A throw-away database for the example.
@@ -32,7 +35,7 @@ services:
     environment:
       DATABASE_URL: *database-url
     depends_on:
-      postgres:
+      database:
         condition: service_healthy
 
   # bin/console of the Symfony Go service.
@@ -47,7 +50,7 @@ services:
       PROVIDER_URL: http://provider:8080/
       PROVIDER_TOKEN: provider-secret
     depends_on:
-      postgres:
+      database:
         condition: service_healthy
       provider:
         condition: service_started

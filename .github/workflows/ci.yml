@@ -58,13 +58,53 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: stable
-      - name: Data layer against a real PostgreSQL server
+      - name: Data layer and Messenger transport against a real PostgreSQL server
         working-directory: database/pgtest
         run: go vet ./... && go test -race ./...
         env:
           TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
           # Without a server the tests skip: here that must be a failure.
           REQUIRE_POSTGRES: "1"
+
+  mysql:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: MySQL 8.4
+            image: mysql:8.4
+            health: mysql -h127.0.0.1 -uroot -proot -e "SELECT 1"
+          - name: MariaDB 11
+            image: mariadb:11
+            health: mariadb -h127.0.0.1 -uroot -proot -e "SELECT 1"
+    services:
+      mysql:
+        image: ${{ matrix.image }}
+        env:
+          # A throw-away server that lives for the duration of the job.
+          MYSQL_ROOT_PASSWORD: root
+          MARIADB_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "${{ matrix.health }}"
+          --health-interval 3s
+          --health-timeout 5s
+          --health-retries 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - name: Data layer and Messenger transport against a real server
+        working-directory: database/mysqltest
+        run: go vet ./... && go test -race ./...
+        env:
+          TEST_MYSQL_URL: mysql://root:root@127.0.0.1:3306/mysql
+          # Without a server the tests skip: here that must be a failure.
+          REQUIRE_MYSQL: "1"
 
   integration:
     name: Integration
@@ -91,10 +131,16 @@ jobs:
         run: scripts/e2e-published.sh
 
   interop:
-    name: Symfony PHP and Symfony Go together
+    name: Symfony PHP and Symfony Go together (${{ matrix.db }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        db: [postgres, mysql]
     steps:
       - uses: actions/checkout@v7
       # A real Symfony application and a Symfony Go service exchanging
-      # messages through one PostgreSQL database, in Docker.
+      # messages through one database, in Docker.
       - run: examples/symfony-interop/run.sh
+        env:
+          DB: ${{ matrix.db }}

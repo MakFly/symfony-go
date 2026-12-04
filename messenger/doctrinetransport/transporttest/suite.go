@@ -89,6 +89,9 @@ type row struct {
 func (f *fixture) rows() []*row {
 	f.t.Helper()
 	cast := "CAST(%s AS TEXT)"
+	if f.db.Dialect() == database.MySQL {
+		cast = "CAST(%s AS CHAR)"
+	}
 	query := fmt.Sprintf("SELECT id, body, headers, queue_name, "+cast+" AS created_at, "+cast+" AS available_at, delivered_at IS NOT NULL AS delivered FROM messenger_messages ORDER BY id", "created_at", "available_at")
 	rows, err := database.Select[row](context.Background(), f.db, query)
 	if err != nil {
@@ -356,9 +359,37 @@ func Run(t *testing.T, open func(t *testing.T) *database.DB) {
 		transport := f.transport()
 		boom := errors.New("boom")
 
+		if f.db.Dialect() == database.MySQL {
+			// Creating the table would commit the transaction in progress:
+			// the very first use inside one is refused, and what the
+			// caller did before it is rolled back, not half saved.
+			if _, err := f.db.Exec(ctx, "CREATE TABLE witness (id INT PRIMARY KEY)"); err != nil {
+				t.Fatal(err)
+			}
+			err := f.db.Transaction(ctx, func(ctx context.Context) error {
+				if _, err := f.db.Exec(ctx, "INSERT INTO witness (id) VALUES (1)"); err != nil {
+					return err
+				}
+				_, err := transport.Send(ctx, messenger.NewEnvelope(OrderPaid{OrderID: 1}))
+				return err
+			})
+			if err == nil || !strings.Contains(err.Error(), "call Setup at start-up") {
+				t.Fatalf("err = %v", err)
+			}
+			if rows, _ := database.Select[struct{ ID int }](ctx, f.db, "SELECT id FROM witness"); len(rows) != 0 {
+				t.Fatal("the transaction of the caller was committed behind its back")
+			}
+			if err := f.db.Transaction(ctx, func(ctx context.Context) error { return transport.Setup(ctx) }); err == nil {
+				t.Fatal("Setup inside a transaction must be refused on MySQL")
+			}
+			if err := transport.Setup(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+
 		// The very first use, inside a transaction that rolls back: the
-		// table it created is rolled back too, and that must not break
-		// what follows.
+		// table it created is rolled back too (where a table is created at
+		// all), and that must not break what follows.
 		err := f.db.Transaction(ctx, func(ctx context.Context) error {
 			if _, err := transport.Send(ctx, messenger.NewEnvelope(OrderPaid{OrderID: 1})); err != nil {
 				return err

@@ -51,5 +51,11 @@
 // a message dispatched inside db.Transaction is stored if and only if the
 // transaction commits, with the business data it announces.
 //
-// PostgreSQL and SQLite are supported; MySQL is not yet.
+// PostgreSQL, MySQL (8.0 and later), MariaDB (10.6 and later) and SQLite
+// are supported: the server must know FOR UPDATE SKIP LOCKED.
+//
+// On MySQL and MariaDB a schema change commits the transaction in progress:
+// the table is never created inside a transaction there. A process whose
+// first use of the transport is a Send inside db.Transaction must call
+// Setup at start-up.
 package doctrinetransport

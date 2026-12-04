@@ -11,6 +11,8 @@ import (
 	"os"
 	"time"
 
+	// One driver per database the example can run on; DATABASE_URL picks.
+	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/MakFly/symfony-go/databasebundle"

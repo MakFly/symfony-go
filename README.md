@@ -28,6 +28,7 @@ It is meant as the Go companion of a Symfony PHP application rather than its rep
 - [Benchmark](#benchmark)
 - [Limitations](#limitations)
 - [Development](#development)
+- [Release history](#release-history)
 - [License](#license)
 
 ## Principles
@@ -58,7 +59,7 @@ The script downloads the binary of the latest release (macOS and Linux, amd64 an
 
 | Variable | Effect |
 |---|---|
-| `SYMFONY_GO_VERSION=v0.1.0` | Install a specific version instead of the latest one |
+| `SYMFONY_GO_VERSION=v0.1.3` | Install a specific version instead of the latest one |
 | `SYMFONY_GO_INSTALL_DIR=/usr/local/bin` | Install somewhere else than `~/.local/bin` |
 
 Create an application. This needs Go 1.26 or later, and network access to download the framework and the SQLite driver:
@@ -303,7 +304,7 @@ The same as HttpKernel, with typed events. Numbers are listener priorities.
 | `validator` | about forty constraints, with Symfony's messages and codes | Validator |
 | `security` (+ `passwordhasher`, `csrf`) | users, roles, voters, PBKDF2 hashing, CSRF tokens | Security Core, PasswordHasher, Security CSRF |
 | `messenger` | bus, handlers, middleware, `sync`, `in-memory` and `file` transports, worker, retries | Messenger |
-| `messenger/doctrinetransport` | transport on Symfony's `messenger_messages` table, in Symfony's JSON format (PostgreSQL, SQLite) | Doctrine Messenger bridge, `symfony_serializer` |
+| `messenger/doctrinetransport` | transport on Symfony's `messenger_messages` table, in Symfony's JSON format (PostgreSQL, MySQL, MariaDB, SQLite) | Doctrine Messenger bridge, `symfony_serializer` |
 | `httpclient` | client for calling other services: timeout, size limit, errors for 4xx/5xx, retries, circuit breaker, mock transport | HttpClient |
 | `database` | connection from `DATABASE_URL`, transactions, generic repositories, migrations (SQLite, PostgreSQL, MySQL) | Doctrine DBAL, Migrations, and part of the ORM |
 | `framework` | Kernel, FrameworkBundle (HTTP core), `AbstractController`, error pages, commands | FrameworkBundle |
@@ -364,7 +365,7 @@ Then `bin/console messenger:consume go` handles what PHP dispatched. A handler t
 resp, err := provider.Post(ctx, "receipts", httpclient.JSON(payload), httpclient.IdempotencyKey(orderID))
 ```
 
-[`examples/symfony-interop`](examples/symfony-interop) is this scenario with a real Symfony application built from the official skeleton, a Go service and a stand-in provider; `./run.sh` runs it and checks the outcome, and the CI runs it on every push.
+[`examples/symfony-interop`](examples/symfony-interop) is this scenario with a real Symfony application built from the official skeleton, a Go service and a stand-in provider; `./run.sh` runs it and checks the outcome, on PostgreSQL or on MySQL (`DB=mysql`), and the CI runs both on every push.
 
 Delivery is at least once: a handler must tolerate being run twice. A message sent inside `db.Transaction` is stored if and only if the transaction commits.
 
@@ -441,12 +442,12 @@ The full method, the tables for 1, 64 and 256 connections and the raw output of 
 ## Limitations
 
 - **`database` is a mapper, not an ORM**: no unit of work, no identity map, no lazy loading, no relation handling, no composite keys. Reading a related entity is a second, explicit query.
-- **SQLite and PostgreSQL are tested against a real database, MySQL is not.** The SQL generated for MySQL is checked by unit tests, not executed on a server; there, a migration that fails halfway stays partially applied (DDL is not transactional).
+- **MySQL and MariaDB do not undo a failed migration.** SQLite, PostgreSQL, MySQL 8.4 and MariaDB 11 are all tested against a real server, but on the last two a schema change is committed at once: a migration that fails halfway stays partially applied, and the error says so. For the same reason the `doctrine://` transport never creates its table inside a transaction there: call `Setup` at start-up if your first message is sent inside `db.Transaction`.
 - **Code review**: the security, validation and messaging code has been reviewed once, with fixes; the review of `console` was only partial. Nothing has had an independent audit.
 - **Missing components**: Form, Translation, Mailer, Cache, Serializer, HttpClient, Scheduler, Workflow, the profiler and debug toolbar, `make:*` commands.
 - **Security**: no "remember me", no login throttling, no impersonation (`switch_user`). Put a rate limiter in front of the login endpoint. Logout answers any request to its path, without CSRF token, as Symfony does by default.
 - **Sessions**: no locking; two concurrent requests from the same visitor overwrite each other, the last one saved wins.
-- **Messenger**: the durable transports are a local directory (`file://`) and the database (`doctrine://`, PostgreSQL and SQLite); no AMQP nor Redis. A handler slower than the redelivery timeout (one hour by default) gets its message delivered a second time: there is no keep-alive.
+- **Messenger**: the durable transports are a local directory (`file://`) and the database (`doctrine://`, on PostgreSQL, MySQL 8.0+, MariaDB 10.6+ and SQLite); no AMQP nor Redis. A handler slower than the redelivery timeout (one hour by default) gets its message delivered a second time: there is no keep-alive.
 - **HttpClient**: responses are read entirely in memory, there is no streaming and no multiplexing.
 - **Templates**: the syntax is that of `html/template`, not Twig (no `|` filters, no `parent()`).
 - **Hashing**: PBKDF2-SHA256 only, because bcrypt and argon2 are not in the standard library.
@@ -473,17 +474,22 @@ go test -short ./...                            # offline: skips the generated a
 (cd database/sqlitetest && go test -race ./...) # the data layer and the doctrine transport against a real SQLite
 ```
 
-Against PostgreSQL, with a throw-away server:
+Against PostgreSQL and MySQL (or MariaDB), with throw-away servers:
 
 ```sh
 docker run -d --name sfgo-pg -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:55432:5432 postgres:17-alpine
 (cd database/pgtest && TEST_POSTGRES_URL=postgresql://postgres:postgres@127.0.0.1:55432/postgres go test -race ./...)
-examples/symfony-interop/run.sh                 # both frameworks, end to end (Docker)
+
+docker run -d --name sfgo-mysql -e MYSQL_ROOT_PASSWORD=root -p 127.0.0.1:53306:3306 mysql:8.4
+(cd database/mysqltest && TEST_MYSQL_URL=mysql://root:root@127.0.0.1:53306/mysql go test -race ./...)
+
+examples/symfony-interop/run.sh                 # both frameworks, end to end, on PostgreSQL (Docker)
+DB=mysql examples/symfony-interop/run.sh        # the same on MySQL
 ```
 
 The test of `skeleton` installs an application in a temporary directory, then runs `go mod tidy`, `go vet`, `go test` and the migration commands in it: a generated application is verified on every run.
 
-`database/sqlitetest` and `database/pgtest` are separate Go modules: they need a driver, which the framework module must not ship.
+`database/sqlitetest`, `database/pgtest` and `database/mysqltest` are separate Go modules: they need a driver, which the framework module must not ship.
 
 Two scripts verify the distribution without publishing anything:
 
@@ -493,6 +499,34 @@ scripts/e2e-published.sh    # release rehearsal: a tag in a throw-away repositor
 ```
 
 The release procedure is described in [`RELEASING.md`](RELEASING.md) (in French).
+
+## Release history
+
+What each version brought, most recent first. The binaries and their checksums are on the [releases page](https://github.com/MakFly/symfony-go/releases).
+
+### Unreleased
+
+Nothing yet.
+
+### v0.1.3 — 4 December 2026
+
+There is no v0.1.2.
+
+- **MySQL and MariaDB**: the data layer and the `doctrine://` Messenger transport are tested against MySQL 8.4 and MariaDB 11, and the transport now supports them. The example with Symfony PHP runs on MySQL as well (`DB=mysql`).
+- A migration that fails on MySQL or MariaDB says that it may be partially applied.
+
+### v0.1.1 — 4 December 2026
+
+- **Security fixes.** `access_control` rules now apply to paths no firewall handles, which answer 401 instead of being served to everyone; a rule restricted to `GET` also covers `HEAD`. `EqualTo` and `IdenticalTo` fail when the compared field is absent instead of being switched off. If you relied on the previous behaviour of `access_control`, review your rules before upgrading.
+- **Working with Symfony PHP**: the `doctrine://` Messenger transport (PostgreSQL, SQLite), on the table and in the format of Symfony's Doctrine transport; `examples/symfony-interop`.
+- **`httpclient`**: timeout, response size limit, errors for 4xx and 5xx, retries, circuit breaker, mock transport.
+- **`TrustedHosts`** option, the counterpart of `trusted_hosts`.
+- PostgreSQL tested against a real server.
+- Fixes in `validator` (`Unique`, `JSON`, `URL`, `Date`, `DivisibleBy`), `messenger` (replay from the failure transport, retry delays) and `console` (combined short options, wide characters, concurrent output).
+
+### v0.1.0 — 4 December 2026
+
+- First release: the components, the framework and its bundles, the `symfony-go` command and the application skeleton, `install.sh`, and the benchmark against Symfony PHP.
 
 ## License
 

@@ -1,0 +1,3 @@
+go median_ms=128 min_ms=119 max_ms=136 runs=7
+php-classic median_ms=278 min_ms=269 max_ms=317 runs=7
+php-worker median_ms=286 min_ms=274 max_ms=364 runs=7

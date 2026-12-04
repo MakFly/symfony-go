@@ -1,0 +1,6 @@
+###> symfony-go/framework ###
+/.env.local
+/.env.*.local
+/var/
+/app
+###< symfony-go/framework ###

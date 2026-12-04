@@ -1,0 +1,60 @@
+# Builds the symfony-go command for every platform and publishes it as a
+# GitHub Release. Run by .github/workflows/release.yml when a tag is pushed.
+#
+# The archive names carry no version, so that the "latest" download URL of
+# GitHub is stable — install.sh relies on it:
+#   https://github.com/MakFly/symfony-go/releases/latest/download/symfony-go_linux_amd64.tar.gz
+version: 2
+
+project_name: symfony-go
+
+builds:
+  - id: symfony-go
+    main: ./cmd/symfony-go
+    binary: symfony-go
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      # The version the command reports, and that `symfony-go new` writes
+      # in the go.mod of the applications it creates.
+      - -s -w -X github.com/MakFly/symfony-go/framework.version={{ .Tag }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: symfony-go
+    name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+
+release:
+  # A tag such as v1.0.0-rc.1 is published as a pre-release, which GitHub
+  # does not serve as "latest".
+  prerelease: auto

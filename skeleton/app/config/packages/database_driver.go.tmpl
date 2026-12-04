@@ -1,0 +1,12 @@
+package packages
+
+// The database/sql driver of the application. The framework depends on the
+// standard library only and ships no driver: the application picks its own.
+//
+// To use another database, replace this import and DATABASE_URL in .env:
+//
+//	PostgreSQL  _ "github.com/jackc/pgx/v5/stdlib"   postgresql://user:password@127.0.0.1:5432/app
+//	MySQL       _ "github.com/go-sql-driver/mysql"   mysql://user:password@127.0.0.1:3306/app
+//
+// The migrations are written for one database: adapt migrations/*.sql too.
+import _ "modernc.org/sqlite"

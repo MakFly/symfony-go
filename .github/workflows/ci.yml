@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests (Go ${{ matrix.go }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Go the framework supports (the go line of go.mod).
+          - { go: "1.25", os: ubuntu-latest }
+          - { go: stable, os: ubuntu-latest }
+          - { go: stable, os: macos-latest }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+      - name: Formatting
+        if: matrix.go == 'stable'
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
+      # -short skips the generated application, which needs a newer Go than
+      # the framework because of its SQLite driver; the integration job runs it.
+      - run: go test -race -short ./...
+
+  integration:
+    name: Integration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - name: Generated application (skeleton, SQLite, migrations)
+        run: go test -race ./skeleton/
+      - name: Data layer against a real SQLite database
+        working-directory: database/sqlitetest
+        run: go vet ./... && go test -race ./...
+      - name: Benchmark application builds
+        working-directory: benchmarks/goapp
+        run: go vet ./...
+      - name: install.sh
+        run: shellcheck install.sh && scripts/test-install.sh
+      - name: An application created from a published version
+        run: scripts/e2e-published.sh

@@ -1,0 +1,11 @@
+{{ extends "base.html.tmpl" }}
+
+{{ define "title" }}{{ .post.Title }}{{ end }}
+
+{{ define "body" }}
+<main class="welcome">
+    <p class="eyebrow"><a href="{{ path "blog_index" }}">Blog</a> &middot; {{ .post.CreatedAt | date "2 January 2006" }}</p>
+    <h1>{{ .post.Title }}</h1>
+    <p>{{ nl2br .post.Body }}</p>
+</main>
+{{ end }}

@@ -1,0 +1,21 @@
+# Build outputs
+/bin/symfony-go
+/dist/
+*.test
+# ... but not the environment file of the test environment.
+!.env.test
+*.out
+*.prof
+
+# Runtime files of an application run in place
+/var/
+/skeleton/app/var/
+
+# Local configuration and secrets
+.env.local
+.env.*.local
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/

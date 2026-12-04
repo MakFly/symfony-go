@@ -1,0 +1,11 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <title>{{ block "title" . }}Bench{{ end }}</title>
+    </head>
+    <body>
+        <nav><a href="{{ path "hello" "name" "World" }}">Hello</a> <a href="{{ path "posts" }}">Posts</a></nav>
+        {{ block "body" . }}{{ end }}
+    </body>
+</html>

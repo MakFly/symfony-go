@@ -1,0 +1,12 @@
+date=2026-12-04T01:14:51Z
+rounds=3 duration=6s warmup=3s concurrency=1 64 256
+server_cpus=0-3 load_cpus=8-15
+host=Darwin 25.6.0 arm64
+docker=29.8.2 OrbStack cpus=18 mem=16816517120
+go=go version go1.27.4 linux/arm64
+php=PHP 8.5.13 (cli) (built: Nov 24 2026 04:23:11) (ZTS)
+frankenphp=FrankenPHP v1.14.1
+symfony=Symfony v8.1.13 (env: prod, debug: false)
+oha=oha 1.17.0
+image_go_bytes=20098949
+image_php_bytes=976886364

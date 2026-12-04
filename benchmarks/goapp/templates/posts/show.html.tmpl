@@ -1,0 +1,4 @@
+{{ extends "base.html.tmpl" }}
+{{ define "title" }}{{ .post.Title }}{{ end }}
+{{ define "body" }}<h1>{{ .post.Title }}</h1>
+        <p>{{ .post.Body }}</p>{{ end }}

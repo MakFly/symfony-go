@@ -1,0 +1,6 @@
+.git
+bin
+var
+**/var
+benchmarks/results
+benchmarks/symfony

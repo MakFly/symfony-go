@@ -1,0 +1,4 @@
+<article>
+    <h2><a href="{{ path "blog_show" "slug" .Slug }}">{{ .Title }}</a></h2>
+    <p class="eyebrow">{{ .CreatedAt | date "2 January 2006" }}</p>
+</article>

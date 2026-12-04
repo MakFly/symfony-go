@@ -1,0 +1,14 @@
+{{ extends "base.html.tmpl" }}
+
+{{ define "title" }}{{ .greeting }}{{ end }}
+
+{{ define "body" }}
+<main class="welcome">
+    <p class="eyebrow">Symfony Go &middot; {{ .app.Environment }}</p>
+    <h1>{{ .greeting }}</h1>
+    <p>Your application is up and running. This page is rendered by <code>HomeController</code>
+       from <code>templates/home/index.html.tmpl</code>.</p>
+
+    {{ template "home/_next_steps.html.tmpl" . }}
+</main>
+{{ end }}

@@ -1,0 +1,62 @@
+name: Release
+
+# Pushing a tag such as v0.1.0 publishes a release: the binaries of the
+# symfony-go command, and, because Go modules are served from tags, the
+# framework itself.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the GitHub Release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # GoReleaser needs the tags and the history
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      # Nothing is published from a commit that does not pass.
+      - run: go vet ./...
+      - run: go test -race ./...
+      - working-directory: database/sqlitetest
+        run: go test -race ./...
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  smoke:
+    name: Install the release and create an application
+    needs: release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - name: install.sh
+        run: sh install.sh
+        env:
+          SYMFONY_GO_VERSION: ${{ github.ref_name }}
+          SYMFONY_GO_INSTALL_DIR: ${{ runner.temp }}/bin
+      - name: symfony-go new
+        run: |
+          "$RUNNER_TEMP/bin/symfony-go" --version
+          "$RUNNER_TEMP/bin/symfony-go" new "$RUNNER_TEMP/app"
+          cd "$RUNNER_TEMP/app"
+          grep -Eq "^(require)?[[:space:]]*github.com/MakFly/symfony-go ${GITHUB_REF_NAME}\$" go.mod
+          go test ./...
+          go run . migrations:migrate --no-interaction

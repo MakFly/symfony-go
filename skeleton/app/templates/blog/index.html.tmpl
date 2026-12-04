@@ -1,0 +1,18 @@
+{{ extends "base.html.tmpl" }}
+
+{{ define "title" }}Blog{{ end }}
+
+{{ define "body" }}
+<main class="welcome">
+    <p class="eyebrow"><a href="{{ path "app_home" }}">Home</a> &middot; Blog</p>
+    <h1>Blog</h1>
+    {{ range .posts }}
+        {{ template "blog/_post.html.tmpl" . }}
+    {{ else }}
+        <p>No post yet. Create one:</p>
+        <pre><code>curl -X POST http://127.0.0.1:8000/api/posts \
+     -H 'Content-Type: application/json' \
+     -d '{"title": "Hello world", "body": "My first post.", "published": true}'</code></pre>
+    {{ end }}
+</main>
+{{ end }}
